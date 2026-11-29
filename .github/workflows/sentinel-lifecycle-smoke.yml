@@ -1,0 +1,178 @@
+name: Sentinel lifecycle smoke test
+
+on:
+  pull_request:
+    branches: [sentinel/thread-lifecycle]
+
+concurrency:
+  group: sentinel-lifecycle-smoke-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: github.server_url == 'https://github.com' && github.repository == 'seyukun/sentinel-review' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'sentinel/thread-lifecycle-smoke'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Start model fixture
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/sentinel-lifecycle-model.py" <<'PY'
+          import json
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from pathlib import Path
+
+          average = 'probes/average.py'
+          retired = 'probes/retired.py'
+          first = Path(retired).is_file()
+          cleanup = not Path(average).is_file()
+          original_title = '空のリストでは平均値を計算できません。'
+          updated_title = '空の入力で平均値の計算が例外になります。'
+          original_fraction = '整数除算で平均値の小数部分が切り捨てられます。'
+          reworded_fraction = '平均値の小数部分が結果に残りません。'
+          new_title = '11件以上の値を渡すと、平均値がずれます。'
+          retired_title = '空のリストから最初の値を取得すると例外になります。'
+
+          def finding(path, line, title, description, evidence, suggestion, severity='medium'):
+              return dict(category='bug', severity=severity, file=path, line=line, title=title,
+                          description=description, evidence=evidence, suggestion=suggestion)
+
+          def findings(patch):
+              changed = []
+              if f'diff --git a/{average} b/{average}\n' in patch:
+                  changed.append(finding(
+                      average, 4, original_title if first else updated_title,
+                      '空のリストでは、分母がゼロになります。' if first else
+                      'average([]) は count がゼロのまま除算に進み、仕様の None の代わりに ZeroDivisionError を送出します。',
+                      'count = len(values); return total // count',
+                      '空のリストを処理してから除算します。' if first else
+                      '関数の先頭で if not values: return None として、空の場合は除算の前に None を返します。', 'high'))
+                  changed.append(finding(average, 5, original_fraction if first else reworded_fraction,
+                                         '1 と 2 の平均は 1.5 ですが、整数除算では 1 になります。',
+                                         'return total // count', '小数部分を残すには / を使います。'))
+                  if not first:
+                      changed.append(finding(average, 5, new_title,
+                                             '合計には先頭10件だけを使いますが、分母は全件数です。1 を11個渡しても平均が 1 になりません。',
+                                             'total = sum(values[:10]); count = len(values)',
+                                             '合計にも同じ全件を使い、sum(values) に変更します。'))
+              if f'diff --git a/{retired} b/{retired}\n' in patch:
+                  changed.append(finding(retired, 2, retired_title, '空のリストには添字 0 の要素がありません。',
+                                         'return values[0]', '空のリストでは None を返します。'))
+              return {'findings': changed}
+
+          def response(prompt):
+              if prompt.startswith('# Group changed folders by review role'):
+                  folders = json.loads(prompt.split('## Folder data\n\n', 1)[1])
+                  return [[folder['index']] for folder in folders]
+              if prompt.startswith('# Match fresh findings to existing review threads'):
+                  assert not first and not cleanup
+                  data = json.loads(prompt.split('## Comparison data\n\n', 1)[1])
+                  comments = data['comments']
+                  assert all(comment['path'] == average for comment in comments)
+                  assert all(retired_title not in comment['body'] for comment in comments)
+                  rules = {
+                      updated_title: (original_title, updated_title),
+                      reworded_fraction: (original_fraction,),
+                      new_title: (new_title,),
+                  }
+                  matches = []
+                  for finding_id, item in data['candidates']:
+                      eligible = [(index, comment) for index, comment in enumerate(comments)
+                                  if any(title in comment['body'] for title in rules[item['title']])]
+                      if eligible:
+                          index, comment = eligible[0]
+                          update = item['title'] == updated_title and original_title in comment['body']
+                          assert not update or comment['editable']
+                          matches.append([finding_id, index, update])
+                  assert len(matches) in (2, 3)
+                  print(f'Compared {len(comments)} active threads: {len(matches)} matches, '
+                        f'{sum(match[2] for match in matches)} updates.', flush=True)
+                  return matches
+              assert 'in Japanese.' in prompt
+              assert '\n## Resolved inline comments\n' not in prompt
+              assert '\n## Comparison data\n' not in prompt
+              patch = json.loads(prompt.rstrip().rsplit('\n', 1)[-1])
+              answer = findings(patch)
+              print(f'Clean review returned {len(answer["findings"])} findings.', flush=True)
+              return answer
+
+          class Model(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.end_headers()
+
+              def do_POST(self):
+                  assert self.path == '/v1/chat/completions'
+                  request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                  assert request['model'] == 'sentinel-lifecycle-fixture'
+                  messages = request['messages']
+                  assert sum(item['role'] == 'user' for item in messages) == 1
+                  assert not any(item['role'] == 'assistant' for item in messages)
+                  content = messages[-1]['content']
+                  prompt = content if isinstance(content, str) else ''.join(part['text'] for part in content if part['type'] == 'text')
+                  answer = json.dumps(response(prompt), ensure_ascii=False)
+                  self.send_response(200)
+                  self.send_header('Content-Type', 'text/event-stream')
+                  self.end_headers()
+                  for delta, finish in (({'role': 'assistant', 'content': answer}, None), ({}, 'stop')):
+                      event = dict(id='fixture', object='chat.completion.chunk', created=1, model=request['model'],
+                                   choices=[dict(index=0, delta=delta, finish_reason=finish)])
+                      self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
+                  self.wfile.write(b'data: [DONE]\n\n')
+
+          HTTPServer(('127.0.0.1', 18765), Model).serve_forever()
+          PY
+          python3 -u "$RUNNER_TEMP/sentinel-lifecycle-model.py" </dev/null > "$RUNNER_TEMP/sentinel-lifecycle-model.log" 2>&1 &
+          for attempt in {1..20}; do
+            if curl --fail --silent http://127.0.0.1:18765/ >/dev/null; then exit 0; fi
+            sleep 0.25
+          done
+          cat "$RUNNER_TEMP/sentinel-lifecycle-model.log"
+          exit 1
+      - id: sentinel
+        uses: seyukun/sentinel-review@699ce6f873e28c4793bb2ef9d28574ab6d70ea30
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          language: ja
+          LLM_API_URL: http://127.0.0.1:18765/v1
+          LLM_MODEL_ID: sentinel-lifecycle-fixture
+      - name: Show model fixture result
+        if: always()
+        run: cat "$RUNNER_TEMP/sentinel-lifecycle-model.log"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sentinel-lifecycle-${{ github.run_attempt }}
+          path: ${{ steps.sentinel.outputs.review-file }}
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pull-requests: write
+      contents: write
+    steps:
+      - id: result
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.review.outputs.artifact-id }}
+          path: ${{ runner.temp }}/sentinel-lifecycle
+      - uses: seyukun/sentinel-review/publish@699ce6f873e28c4793bb2ef9d28574ab6d70ea30
+        with:
+          pr-number: ${{ github.event.pull_request.number }}
+          review-file: ${{ steps.result.outputs.download-path }}/review.json
+          github-token: ${{ github.token }}
