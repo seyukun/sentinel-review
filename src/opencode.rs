@@ -420,18 +420,30 @@ fn parse_events(stdout: &[u8]) -> Result<String> {
     let output =
         std::str::from_utf8(stdout).map_err(|_| anyhow!("OpenCode output is not UTF-8"))?;
     let mut turn = None;
-    let mut seen_messages = HashSet::new();
+    let mut retired_messages = HashSet::new();
     let mut finished = false;
     let mut last_retry = 0;
     let mut retry_needs_fresh_message = None;
     let mut text = String::new();
-    let invalid = "unsupported or malformed OpenCode review event";
-    let mismatched = "OpenCode review event IDs do not match the active session or message";
-    let unexpected = "unexpected OpenCode review event sequence";
+    let invalid = "unsupported or malformed event";
+    let unexpected = "unexpected event sequence";
 
     // 同一ターンのIDとイベント順の検証
-    for line in output.lines() {
-        ensure!(line.trim_start().starts_with('{'), "{invalid}");
+    for (index, line) in output.lines().enumerate() {
+        let event_error = |kind: &str, reason: &'static str| {
+            let kind = match kind {
+                "retry" | "step_start" | "text" | "step_finish" => kind,
+                _ => "unknown",
+            };
+            anyhow!(
+                "OpenCode review event at line {} ({kind}): {reason}",
+                index + 1
+            )
+        };
+        ensure!(
+            line.trim_start().starts_with('{'),
+            event_error("unknown", invalid)
+        );
         let event: Event = match serde_json::from_str(line) {
             Ok(event) => event,
             Err(_) => {
@@ -441,19 +453,30 @@ fn parse_events(stdout: &[u8]) -> Result<String> {
                     attempt,
                     error,
                     ..
-                } = serde_json::from_str(line).map_err(|_| anyhow!("{invalid}"))?;
+                } = serde_json::from_str(line).map_err(|_| {
+                    let event = serde_json::from_str::<Value>(line).ok();
+                    let kind = event.as_ref().and_then(|event| event.get("type"));
+                    event_error(kind.and_then(Value::as_str).unwrap_or("unknown"), invalid)
+                })?;
                 ensure!(
                     error.get("type").is_some_and(Value::is_string)
                         && error.get("message").is_some_and(Value::is_string),
-                    "{invalid}"
+                    event_error("retry", invalid)
+                );
+                let (active_session, active_message) = turn
+                    .as_ref()
+                    .ok_or_else(|| event_error("retry", "retry before step_start"))?;
+                ensure!(
+                    *active_session == session_id,
+                    event_error("retry", "mismatched session ID")
                 );
                 ensure!(
-                    turn.as_ref() == Some(&(session_id, message_id)),
-                    "{mismatched}"
+                    *active_message == message_id,
+                    event_error("retry", "mismatched message ID")
                 );
                 ensure!(
                     !finished && retry_needs_fresh_message != Some(true) && attempt > last_retry,
-                    "{unexpected}"
+                    event_error("retry", unexpected)
                 );
                 last_retry = attempt;
                 // 可視テキストが出た試行の再試行は別のメッセージで始まる
@@ -463,29 +486,52 @@ fn parse_events(stdout: &[u8]) -> Result<String> {
             }
         };
         let ids = (event.session_id, event.part.message_id);
-        let starts_after_retry = event.kind == "step_start" && retry_needs_fresh_message.is_some();
+        let kind = event.kind.as_str();
         ensure!(
             !ids.0.is_empty()
-                && !ids.1.is_empty()
                 && ids.0 == event.part.session_id
-                && turn.as_ref().is_none_or(|turn| {
-                    turn.0 == ids.0 && (turn.1 == ids.1 || starts_after_retry)
-                }),
-            "{mismatched}"
+                && turn.as_ref().is_none_or(|turn| turn.0 == ids.0),
+            event_error(kind, "mismatched session ID")
+        );
+        ensure!(!ids.1.is_empty(), event_error(kind, "missing message ID"));
+        // v2.4.2 の reconcile は再試行で置き換えられた応答のテキストや失敗通知も補完する
+        if retired_messages.contains(&ids.1) {
+            match (kind, &event.part.content) {
+                ("text", PartContent::Text { .. }) => continue,
+                ("step_finish", PartContent::StepFinish { reason }) if reason == "error" => {
+                    continue;
+                }
+                _ => bail!(event_error(kind, "mismatched message ID")),
+            }
+        }
+        let starts_after_retry = kind == "step_start" && retry_needs_fresh_message.is_some();
+        ensure!(
+            turn.as_ref()
+                .is_none_or(|turn| turn.1 == ids.1 || starts_after_retry),
+            event_error(kind, "mismatched message ID")
         );
         let can_continue = turn.is_some() && retry_needs_fresh_message != Some(true);
-        match (event.kind.as_str(), event.part.content) {
+        match (kind, event.part.content) {
             ("step_start", PartContent::StepStart) if turn.is_none() || starts_after_retry => {
-                ensure!(seen_messages.insert(ids.1.clone()), "{mismatched}");
+                if let Some((_, previous_message)) = turn.take() {
+                    ensure!(
+                        previous_message != ids.1,
+                        event_error(kind, "duplicate step_start")
+                    );
+                    retired_messages.insert(previous_message);
+                }
                 turn = Some(ids);
             }
             // step_finish後のテキスト補完への対応
             ("text", PartContent::Text { text: chunk }) if can_continue => text.push_str(&chunk),
             ("step_finish", PartContent::StepFinish { reason }) if can_continue && !finished => {
-                ensure!(reason == "stop", "OpenCode review did not finish with stop");
+                ensure!(
+                    reason == "stop",
+                    event_error(kind, "finish reason is not stop")
+                );
                 finished = true;
             }
-            _ => bail!("{unexpected}"),
+            _ => bail!(event_error(kind, unexpected)),
         }
         retry_needs_fresh_message = None;
     }
@@ -1024,6 +1070,76 @@ mod tests {
         ] {
             assert_eq!(parse_events(output.as_bytes()).unwrap(), "assistant text");
         }
+    }
+
+    // OpenCode v2.4.2 の reconcile に基づく、再試行前の応答が後から届く順序
+    #[test]
+    fn discards_reconciled_output_from_a_retired_message() {
+        let retry = RETRY
+            .replace("provider.rate-limit", "provider.invalid-output")
+            .replace("429", "502");
+        let [start, text, stop] = [START, TEXT, STOP].map(|event| event.replace("msg_1", "msg_2"));
+        let text = text.replace("assistant text", r#"{\"findings\":[]}"#);
+        let failed_finish = STOP.replace(r#""reason":"stop""#, r#""reason":"error""#);
+        for output in [
+            format!("{START}{retry}{start}{TEXT}{failed_finish}{text}{stop}"),
+            format!("{START}{retry}{start}{text}{stop}{TEXT}{failed_finish}"),
+        ] {
+            assert_eq!(
+                parse_events(output.as_bytes()).unwrap(),
+                r#"{"findings":[]}"#
+            );
+        }
+    }
+
+    // 失敗したメッセージ以外の再出力や古い stop の拒否と、診断の非表示範囲を確認する
+    #[test]
+    fn rejects_unrelated_replay_with_sanitized_event_details() {
+        let [start, text, stop] = [START, TEXT, STOP].map(|event| event.replace("msg_1", "msg_2"));
+        for (event, kind, reason) in [
+            (
+                TEXT.replace("msg_1", "private-message"),
+                "text",
+                "mismatched message ID",
+            ),
+            (
+                TEXT.replace("ses_1", "private-session"),
+                "text",
+                "mismatched session ID",
+            ),
+            (
+                TEXT.replacen("ses_1", "private-session", 1),
+                "text",
+                "mismatched session ID",
+            ),
+            (STOP.to_owned(), "step_finish", "mismatched message ID"),
+            (
+                TEXT.replace(r#""text":"assistant text""#, r#""text":false"#),
+                "text",
+                "unsupported or malformed event",
+            ),
+        ] {
+            let output = format!("{START}{RETRY}{start}{text}{event}{stop}");
+            let error = parse_events(output.as_bytes()).unwrap_err();
+            assert_eq!(
+                format!("{error:?}"),
+                format!("OpenCode review event at line 5 ({kind}): {reason}")
+            );
+        }
+
+        let error = parse_events(RETRY.as_bytes()).unwrap_err();
+        assert_eq!(
+            format!("{error:?}"),
+            "OpenCode review event at line 1 (retry): retry before step_start"
+        );
+
+        let unknown = r#"{"type":"private-event","error":{"message":"private-payload"}}"#;
+        let output = format!("{START}{unknown}\n{TEXT}{STOP}");
+        let error = parse_events(output.as_bytes()).unwrap_err();
+        assert_eq!(
+            format!("{error:?}"),
+            "OpenCode review event at line 2 (unknown): unsupported or malformed event"
+        );
     }
 
     // 所属が違う再試行、再試行後の未完了、古いメッセージの混入を拒否する
