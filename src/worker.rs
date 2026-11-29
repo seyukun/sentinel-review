@@ -53,7 +53,7 @@ pub(crate) fn review_patch(
     patch: &str,
     concurrency: NonZeroUsize,
     plan: impl FnOnce(&str) -> Result<String>,
-    run: impl Fn(&str, &BTreeSet<String>) -> Result<String> + Sync,
+    run: impl Fn(&str, &BTreeSet<String>, bool) -> Result<String> + Sync,
 ) -> Result<Review> {
     if patch.is_empty() {
         return Ok(Review::default());
@@ -316,7 +316,7 @@ fn split_large_scopes(scopes: Vec<Scope>) -> Option<Vec<Scope>> {
 fn review_scopes(
     scopes: &[Scope],
     cap: usize,
-    run: impl Fn(&str, &BTreeSet<String>) -> Result<String> + Sync,
+    run: impl Fn(&str, &BTreeSet<String>, bool) -> Result<String> + Sync,
 ) -> Result<Review> {
     let next = AtomicUsize::new(0);
     let remaining = Mutex::new(RESPONSE_LIMIT);
@@ -333,23 +333,41 @@ fn review_scopes(
             let Some(scope) = scopes.get(index) else {
                 return Ok::<_, anyhow::Error>(reports);
             };
-            let response = run(&scope.patch, &scope.files).with_context(|| {
+            let session_error = || {
                 format!(
                     "OpenCode review session {}/{} failed ({} patch bytes)",
                     index + 1,
                     scopes.len(),
                     scope.patch.len()
                 )
-            })?;
-            {
-                let mut left = remaining.lock().unwrap();
-                ensure!(
-                    response.len() <= *left,
-                    "OpenCode review responses exceed 1 MiB in total"
-                );
-                *left -= response.len();
-            }
-            let report = Review::parse(&response)?;
+            };
+            // shortcut: 解析失敗時のみ新規セッションで1回再試行、再失敗が続く場合は構造化出力を検討
+            let mut retry = false;
+            let report = loop {
+                let response =
+                    run(&scope.patch, &scope.files, retry).with_context(session_error)?;
+                {
+                    let mut left = remaining.lock().unwrap();
+                    ensure!(
+                        response.len() <= *left,
+                        "OpenCode review responses exceed 1 MiB in total"
+                    );
+                    *left -= response.len();
+                }
+                match Review::parse(&response) {
+                    Ok(report) => break report,
+                    Err(error) if retry => return Err(error).with_context(session_error),
+                    Err(_) => {
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "Warning: invalid review JSON in OpenCode session {}/{}; retrying once.",
+                            index + 1,
+                            scopes.len()
+                        );
+                        retry = true;
+                    }
+                }
+            };
             ensure!(
                 report
                     .findings
@@ -487,7 +505,7 @@ mod tests {
             PATCH.trim_end().to_owned(),
         ] {
             for cap in [NonZeroUsize::MIN, TWO] {
-                let error = review_patch(&patch, cap, |_| unreachable!(), |_, _| unreachable!())
+                let error = review_patch(&patch, cap, |_| unreachable!(), |_, _, _| unreachable!())
                     .err()
                     .unwrap();
                 assert_eq!(
@@ -508,7 +526,7 @@ mod tests {
         let expected = BTreeSet::from(["README.md".to_owned(), "LICENSE".to_owned()]);
         for cap in [NonZeroUsize::MIN, TWO] {
             assert!(
-                review_patch("", cap, |_| unreachable!(), |_, _| unreachable!())
+                review_patch("", cap, |_| unreachable!(), |_, _, _| unreachable!())
                     .unwrap()
                     .findings
                     .is_empty()
@@ -518,7 +536,7 @@ mod tests {
                 patch,
                 cap,
                 |_| unreachable!(),
-                |scope, files| {
+                |scope, files, _| {
                     assert_eq!(scope, patch);
                     assert_eq!(files, &expected);
                     calls.fetch_add(1, Relaxed);
@@ -558,7 +576,7 @@ mod tests {
                 );
                 Ok("[[1],[2,0]]".to_owned())
             },
-            |patch, files| {
+            |patch, files, _| {
                 if files.contains("src/api/route.rs") {
                     assert_eq!(patch, format!("{api}{tests}"));
                     assert_eq!(files.len(), 2);
@@ -620,7 +638,7 @@ mod tests {
             &[first.as_str(), ui, &related, &next, &large, tail, docs].concat(),
             NonZeroUsize::MIN,
             |_| Ok("[[4],[3,2,0],[1]]".to_owned()),
-            |patch, files| {
+            |patch, files, _| {
                 let (expected_patch, expected_files) = expected[calls.fetch_add(1, Relaxed)];
                 assert!(
                     patch == expected_patch,
@@ -650,7 +668,8 @@ mod tests {
             &format!("{first}{second}"),
             NonZeroUsize::MIN,
             |_| unreachable!(),
-            |patch, files| {
+            |patch, files, retry| {
+                assert!(!retry);
                 if files.contains("src/first") {
                     assert!(patch == first, "unexpected patch bytes: {}", patch.len());
                     assert_eq!(files.len(), 1);
@@ -696,7 +715,7 @@ mod tests {
                         .map(str::to_owned)
                         .map_err(|error| anyhow!("{error}"))
                 },
-                |patch, files| {
+                |patch, files, _| {
                     assert_eq!(files.len(), 1);
                     let file = files.first().unwrap();
                     assert_eq!(patch, format!("diff --git a/{file} b/{file}\n"));
@@ -740,7 +759,7 @@ mod tests {
             &patches.concat(),
             NonZeroUsize::MIN,
             |_| unreachable!(),
-            |patch, files| {
+            |patch, files, _| {
                 let index = calls.fetch_add(1, Relaxed);
                 assert!(
                     patch == patches[index],
@@ -762,7 +781,8 @@ mod tests {
             PATCH,
             TWO,
             |_| Ok("[[0],[1,2]]".to_owned()),
-            |_, files| {
+            |_, files, retry| {
+                assert!(!retry);
                 if files.contains("src/first/file") {
                     Ok(finding_response("src/second/file"))
                 } else {
@@ -774,6 +794,82 @@ mod tests {
         .unwrap();
         assert!(error.to_string().contains("outside its assigned files"));
         assert!(!error.to_string().contains("src/second/file"));
+    }
+
+    // 解析に失敗した担当差分だけを同じ内容で再レビューする
+    #[test]
+    fn retries_only_the_scope_with_invalid_review_json() {
+        let calls = AtomicUsize::new(0);
+        let review = review_patch(
+            PATCH,
+            NonZeroUsize::MIN,
+            |_| Ok("[[0],[1],[2]]".to_owned()),
+            |patch, files, retry| {
+                let index = calls.fetch_add(1, Relaxed);
+                assert_eq!(retry, index == 2);
+                let file = [
+                    "src/first/file",
+                    "src/second/file",
+                    "src/second/file",
+                    "src/third/file",
+                ][index];
+                assert_eq!(patch, format!("diff --git a/{file} b/{file}\n"));
+                assert_eq!(files, &BTreeSet::from([file.to_owned()]));
+                if index == 1 {
+                    Ok(r#"{"findings":[{"title":"unescaped "quote""}]}"#.to_owned())
+                } else {
+                    Ok(finding_response(file))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.load(Relaxed), 4);
+        assert!(
+            review
+                .findings
+                .iter()
+                .map(|finding| finding.file.as_str())
+                .eq(["src/first/file", "src/second/file", "src/third/file"])
+        );
+    }
+
+    // 再試行も解析に失敗した場合の応答本文の非表示確認
+    #[test]
+    fn rejects_two_invalid_reviews_without_echoing_output() {
+        let patch = "diff --git a/file b/file\n";
+        let calls = AtomicUsize::new(0);
+        let error = review_patch(
+            patch,
+            NonZeroUsize::MIN,
+            |_| unreachable!(),
+            |_, _, retry| {
+                let index = calls.fetch_add(1, Relaxed);
+                assert_eq!(retry, index == 1);
+                Ok([
+                    "first-private-response",
+                    r#"{"findings":[],"second-private-response":true}"#,
+                ][index]
+                    .to_owned())
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(calls.load(Relaxed), 2);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "OpenCode review session 1/1 failed ({} patch bytes)",
+                patch.len()
+            )
+        );
+        assert!(
+            error
+                .root_cause()
+                .to_string()
+                .contains("Invalid review JSON (Data)")
+        );
+        let diagnostic = format!("{error:?}");
+        assert!(!diagnostic.contains("private-response"));
     }
 
     // ワーカー別の処理順と異なる全スコープの結果順と並行上限の確認
@@ -791,7 +887,7 @@ mod tests {
             PATCH,
             TWO,
             |_| Ok("[[0],[1],[2]]".to_owned()),
-            |_, files| {
+            |_, files, _| {
                 let file = files.first().unwrap().as_str();
                 peak.fetch_max(active.fetch_add(1, SeqCst) + 1, SeqCst);
                 // 第一と第三を同じワーカーに割り当てる完了待ち
@@ -823,18 +919,25 @@ mod tests {
         );
     }
 
-    // スコープ個別ではなく全応答合計での上限超過の拒否
+    // 解析できなかった応答もスコープをまたいだ合計バイト上限に含める
     #[test]
     fn bounds_combined_response_bytes() {
-        let response = format!("{EMPTY_REVIEW}{}", " ".repeat(RESPONSE_LIMIT / 2));
+        let valid = format!("{EMPTY_REVIEW}{}", " ".repeat(RESPONSE_LIMIT / 4));
+        let invalid = format!("invalid{}", " ".repeat(RESPONSE_LIMIT / 2));
+        let calls = AtomicUsize::new(0);
         let error = review_patch(
             PATCH,
-            TWO,
+            NonZeroUsize::MIN,
             |_| Ok("[[0],[1],[2]]".to_owned()),
-            |_, _| Ok(response.clone()),
+            |_, _, retry| {
+                let index = calls.fetch_add(1, Relaxed);
+                assert_eq!(retry, index == 2);
+                Ok([&valid, &invalid, &valid][index].clone())
+            },
         )
         .err()
         .unwrap();
+        assert_eq!(calls.load(Relaxed), 3);
         assert!(error.to_string().contains("1 MiB"));
     }
 }

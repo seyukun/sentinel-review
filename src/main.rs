@@ -214,8 +214,17 @@ fn run_review(
     let run = |prompt: &str| opencode::run(prompt, &config, timeout);
 
     // 差分のみの独立レビューの集約
-    let review = worker::review_patch(&change.patch, concurrency, run, |patch, _| {
-        run(&review::prompt(patch, language)?)
+    let review = worker::review_patch(&change.patch, concurrency, run, |patch, _, retry| {
+        let mut prompt = review::prompt(patch, language)?;
+        if retry {
+            prompt.insert_str(
+                0,
+                "Return exactly one raw review JSON object with no Markdown or extra text. \
+                 In JSON strings, escape double quotes as `\\\"`, backslashes as `\\\\`, \
+                 and newlines as `\\n`.\n\n",
+            );
+        }
+        run(&prompt)
     })?;
 
     // 全レビュー完了後のみの履歴比較
