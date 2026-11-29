@@ -14,8 +14,8 @@ use serde::Serialize;
 
 use crate::review::Review;
 
-// shortcut: ファイル単位で64 KiBを目安に分割、単一ファイルで制限に達する場合はハンク単位の分割を検討
-const PATCH_TARGET: usize = 64 * 1024;
+// shortcut: ファイル単位で24 KiBを目安に分割、単一ファイルで制限に達する場合はハンク単位の分割を検討
+const PATCH_TARGET: usize = 24 * 1024;
 
 // 成果物の上限に余裕を持たせるモデル応答の合計バイト上限
 const RESPONSE_LIMIT: usize = 1024 * 1024;
@@ -611,9 +611,9 @@ mod tests {
                 lines + 9
             )
         };
-        let first = file_patch("src/a", 3_000);
-        let related = file_patch("tests/a", 5_000);
-        let next = file_patch("tests/b", 5_500);
+        let first = file_patch("src/a", 1_500);
+        let related = file_patch("tests/a", 2_500);
+        let next = file_patch("tests/b", 2_700);
         let large = format!(
             "diff --git a/src/types/link b/src/types/link\ndeleted file mode 100644\n\
              --- a/src/types/link\n+++ /dev/null\n@@ -1,14000 +0,0 @@\n{}\
@@ -658,25 +658,38 @@ mod tests {
         assert_eq!(calls.load(Relaxed), expected.len());
     }
 
-    // 単一フォルダでも分割し、失敗したセッションの番号と担当差分のサイズを報告する
+    // ルート直下の31,497バイトの差分を分割し、失敗したセッションの情報を報告する
     #[test]
     fn reports_failed_session_in_a_split_single_directory() {
-        let header = "diff --git a/src/first b/src/first\n@@ -0,0 +1 @@\n";
-        let first = format!("{header}+{}\n", "x".repeat(64 * 1024 - header.len() - 2));
-        let second = "diff --git a/src/second b/src/second\n";
+        let sections = [
+            (".gitignore", 136),
+            ("Cargo.lock", 9_829),
+            ("Cargo.toml", 466),
+            ("README.md", 15_391),
+            ("action.yml", 5_675),
+        ]
+        .map(|(file, bytes)| {
+            let header = format!("diff --git a/{file} b/{file}\n@@ -0,0 +1 @@\n");
+            format!("{header}+{}\n", "x".repeat(bytes - header.len() - 2))
+        });
+        let first = sections[..3].concat();
+        let second = sections[3..].concat();
+        let first_files =
+            BTreeSet::from([".gitignore", "Cargo.lock", "Cargo.toml"].map(str::to_owned));
+        let second_files = BTreeSet::from(["README.md", "action.yml"].map(str::to_owned));
         let error = review_patch(
             &format!("{first}{second}"),
             NonZeroUsize::MIN,
             |_| unreachable!(),
             |patch, files, retry| {
                 assert!(!retry);
-                if files.contains("src/first") {
+                if files.contains(".gitignore") {
                     assert!(patch == first, "unexpected patch bytes: {}", patch.len());
-                    assert_eq!(files.len(), 1);
+                    assert_eq!(files, &first_files);
                     Ok(EMPTY_REVIEW.to_owned())
                 } else {
-                    assert_eq!(patch, second);
-                    assert_eq!(files, &BTreeSet::from(["src/second".to_owned()]));
+                    assert!(patch == second, "unexpected patch bytes: {}", patch.len());
+                    assert_eq!(files, &second_files);
                     Err(anyhow!("OpenCode review timed out"))
                 }
             },
@@ -746,9 +759,9 @@ mod tests {
     #[test]
     fn skips_planner_when_metadata_exceeds_budget() {
         let name = "x".repeat(224);
-        let patches = ["first", "second"].map(|dir| {
+        let patches = ["first", "second", "third", "fourth"].map(|dir| {
             let mut patch = String::new();
-            for index in 0..75 {
+            for index in 0..40 {
                 let path = format!("{dir}/{name}{index}");
                 writeln!(patch, "diff --git a/{path} b/{path}").unwrap();
             }
@@ -766,7 +779,7 @@ mod tests {
                     "unexpected patch bytes: {}",
                     patch.len()
                 );
-                assert_eq!(files.len(), 75);
+                assert_eq!(files.len(), 40);
                 Ok(EMPTY_REVIEW.to_owned())
             },
         )

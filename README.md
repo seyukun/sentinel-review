@@ -133,7 +133,7 @@ In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates t
 
 When the diff touches multiple folders, Sentinel asks the model once to group them by responsibility, using changed file paths and short samples from the diff. It can separate nested folders such as `src/ui` and `src/api`. Files at the repository root start as one group. A change to just one folder skips the grouping call.
 
-Sentinel checks that the plan covers every changed folder exactly once. If planning fails, each changed folder becomes its own group. Sentinel splits groups larger than 64 KiB into whole-file batches, with a fixed target of 64 KiB of patch text per session. The batches cover the entire diff without mixing roles or truncating files. A single file whose patch exceeds 64 KiB is reviewed alone and may still exceed the provider's limit.
+Sentinel checks that the plan covers every changed folder exactly once. If planning fails, each changed folder becomes its own group. Sentinel splits groups larger than 24 KiB into whole-file batches, with a fixed target of 24 KiB of patch text per session. The batches cover the entire diff without mixing roles or truncating files. A single file whose patch exceeds 24 KiB is reviewed alone and may still exceed the provider's limit.
 
 Each session runs in its own OpenCode process with only its assigned patch. `LLM_AGENT_CONCURRENT` controls how many sessions run at once: the default `1` runs them in sequence, and `2` runs up to two at a time. If the diff cannot be split safely or a review session fails, Sentinel reports an error.
 

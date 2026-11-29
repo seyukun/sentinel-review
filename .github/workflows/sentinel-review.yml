@@ -45,6 +45,7 @@ jobs:
           LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT }}
+          LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
           timeout-seconds: '300'
           working-directory: pull-request
       - id: upload
