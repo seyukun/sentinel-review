@@ -45,6 +45,7 @@ jobs:
           LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT }}
+          timeout-seconds: '300'
           working-directory: pull-request
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
