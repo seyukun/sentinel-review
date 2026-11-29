@@ -1,0 +1,122 @@
+name: Sentinel hosted smoke test
+
+on:
+  pull_request:
+    branches: [sentinel/preview]
+
+jobs:
+  review:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'sentinel/smoke'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Start local model fixture
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/sentinel-model.py" <<'PY'
+          import json
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          previous = 'Empty batches divide by zero'
+          reworded = 'An empty batch raises a division error'
+          distinct = 'Integer division drops fractional results'
+
+          def finding(title, description, suggestion):
+              return dict(category='correctness', severity='medium', file='probes/average.py', line=2,
+                          title=title, description=description, evidence='sum(values) // len(values)',
+                          suggestion=suggestion)
+
+          class Model(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.end_headers()
+
+              def do_POST(self):
+                  assert self.path == '/v1/chat/completions'
+                  request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                  assert request['model'] == 'sentinel-smoke'
+                  content = request['messages'][-1]['content']
+                  prompt = content if isinstance(content, str) else ''.join(p['text'] for p in content if p['type'] == 'text')
+                  if prompt.startswith('# Compare resolved concerns'):
+                      data = json.loads(prompt.rsplit('\n', 1)[-1])
+                      assert [f['title'] for _, f in data['candidates']] == [reworded, distinct]
+                      history = data['resolved_comments']
+                      assert any(c['path'] == 'probes/average.py' and previous in c['body'] for c in history)
+                      matching = next(i for i, c in enumerate(history) if c['path'] == 'probes/average.py' and previous in c['body'])
+                      answer = [[data['candidates'][0][0], matching]]
+                      print('Confirmed matching input with resolved thread history.', flush=True)
+                  else:
+                      _, _, history = prompt.partition('\n\n## Resolved inline comments\n\n')
+                      resolved = bool(history and any(c['path'] == 'probes/average.py' and previous in c['body'] for c in json.loads(history)))
+                      findings = [finding(reworded if resolved else previous, 'An empty list has length zero.', 'Handle an empty list before dividing.')]
+                      if resolved:
+                          findings.append(finding(distinct, 'The average of 1 and 2 is returned as 1.', 'Use true division.'))
+                      answer = {'findings': findings}
+                      print(f'Returned {len(findings)} finding(s); resolved history: {resolved}.', flush=True)
+
+                  def chunk(delta, finish):
+                      return json.dumps(dict(id='chatcmpl-fixture', object='chat.completion.chunk', created=1,
+                          model=request['model'], choices=[dict(index=0, delta=delta, finish_reason=finish)]))
+
+                  self.send_response(200)
+                  self.send_header('Content-Type', 'text/event-stream')
+                  self.end_headers()
+                  for event in (chunk({'role': 'assistant', 'content': json.dumps(answer)}, None), chunk({}, 'stop'), '[DONE]'):
+                      self.wfile.write(f'data: {event}\n\n'.encode())
+
+          HTTPServer(('127.0.0.1', 18765), Model).serve_forever()
+          PY
+          python3 -u "$RUNNER_TEMP/sentinel-model.py" </dev/null > "$RUNNER_TEMP/sentinel-model.log" 2>&1 &
+          for attempt in {1..20}; do
+            if curl --fail --silent http://127.0.0.1:18765/ >/dev/null; then
+              exit 0
+            fi
+            sleep 0.25
+          done
+          cat "$RUNNER_TEMP/sentinel-model.log"
+          exit 1
+      - id: sentinel
+        uses: seyukun/sentinel-review@74267d26f306e02ed8d5ebaede1493bb4bd3fb1a
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          LLM_API_URL: http://127.0.0.1:18765/v1
+          LLM_MODEL_ID: sentinel-smoke
+      - name: Show model fixture result
+        if: always()
+        run: cat "$RUNNER_TEMP/sentinel-model.log"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sentinel-smoke-${{ github.run_attempt }}
+          path: ${{ steps.sentinel.outputs.review-file }}
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pull-requests: write
+    steps:
+      - id: result
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.review.outputs.artifact-id }}
+          path: ${{ runner.temp }}/sentinel-result
+      - uses: seyukun/sentinel-review/publish@74267d26f306e02ed8d5ebaede1493bb4bd3fb1a
+        with:
+          pr-number: ${{ github.event.pull_request.number }}
+          review-file: ${{ steps.result.outputs.download-path }}/review.json
+          github-token: ${{ github.token }}
