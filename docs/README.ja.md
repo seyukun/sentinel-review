@@ -109,16 +109,6 @@ jobs:
 
 照合にはレビュージョブの `pull-requests: read` が必要です。投稿ジョブでは現在の PR とスレッドを再確認します。新しい指摘がない場合も、Outdated になった Sentinel 自身のインラインスレッドは Resolve します。解決済みにした会話は残ります。GitHub では、投稿・編集用の `pull-requests: write` に加え、Resolve に `contents: write` が必要です。1 回の実行で編集と Resolve をそれぞれ最大 50 件行います。
 
-### 再利用ワークフロー
-
-2 つのジョブを Sentinel 側に任せる場合は、`pull_request` ワークフローから `jobs.<id>.uses: seyukun/sentinel-review/.github/workflows/review.yml@<ref>` で[再利用ワークフロー](../.github/workflows/review.yml) を呼び出せます。`<ref>` には、このワークフローを含む信頼済みの公開コミット SHA またはタグを指定します。
-
-呼び出し側のジョブには `contents: write` と `pull-requests: write` を付与します。`with` に `LLM_API_URL` と `LLM_MODEL_ID` を指定し、認証が必要な場合は呼び出し側のジョブの `secrets.LLM_API_KEY` でキーを渡します。OpenCode ネイティブ設定を使う場合は、`with.model`、`with.providers`、`secrets.api-key` を必要に応じて指定します。再利用ワークフローは GitHub.com の同一リポジトリ内の PR のみを対象とし、書き込み権限は投稿ジョブだけに割り当てます。
-
-`with.LLM_API_TYPE` と `with.LLM_REASONING_EFFORT` は任意の文字列入力です。`with.LLM_AGENT_CONCURRENT` は任意の数値入力です（正の整数、既定値 `1`）。指定する場合は、引用符を付けずに `LLM_AGENT_CONCURRENT: 2` のように記述します。`with.timeout-seconds` は任意です（数値、既定値 `120`）。
-
-レビュー本文の言語は `with.language` で指定できます。日本語は `ja`、英語は `en` です。省略時はモデルが言語を選びます。
-
 ### レビュー Action の入力
 
 API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定します。OpenCode の JSON 設定は Sentinel が自動生成します。OpenCode のネイティブ入力（`model`、`providers`（`{}` も含む）、`api-key`）を使う場合は、`LLM_API_TYPE`、`LLM_API_URL`、`LLM_MODEL_ID`、`LLM_API_KEY`、`LLM_REASONING_EFFORT` を指定しないでください。`LLM_AGENT_CONCURRENT` はどちらのモードでも使えます。

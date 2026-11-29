@@ -109,16 +109,6 @@ Sentinel first reviews the diff without existing comments. It then makes one add
 
 The review job needs `pull-requests: read` for comparison. The publisher rechecks the PR and live threads before acting. It resolves outdated Sentinel inline threads, even when there are no new findings. Resolved discussions remain visible. GitHub requires `contents: write` to resolve threads, in addition to `pull-requests: write` for posting and editing. Each run can edit up to 50 comments and resolve up to 50 threads.
 
-### Reusable workflow
-
-To let Sentinel define both jobs, call the [reusable workflow](.github/workflows/review.yml) from your `pull_request` workflow with `jobs.<id>.uses: seyukun/sentinel-review/.github/workflows/review.yml@<ref>`. Replace `<ref>` with a trusted, published commit SHA or tag that contains the workflow.
-
-Grant the calling job `contents: write` and `pull-requests: write`. Set `LLM_API_URL` and `LLM_MODEL_ID` in `with`. If authentication is required, pass the repository secret as `secrets.LLM_API_KEY` on the calling job. For native OpenCode settings, use `with.model`, `with.providers`, and `secrets.api-key` as applicable. The reusable workflow runs only for same-repository PRs on GitHub.com and grants write access only to the publish job.
-
-`with.LLM_API_TYPE` and `with.LLM_REASONING_EFFORT` are optional strings. `with.LLM_AGENT_CONCURRENT` is an optional number (positive integer, default `1`); for example, specify `LLM_AGENT_CONCURRENT: 2` without quotes. `with.timeout-seconds` is optional (number, default `120`).
-
-Use `with.language` to choose the language of the generated review text: `en` for English or `ja` for Japanese. Leave it unset to let the model choose.
-
 ### Review action inputs
 
 In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates the OpenCode JSON configuration automatically. Leave `LLM_API_TYPE`, `LLM_API_URL`, `LLM_MODEL_ID`, `LLM_API_KEY`, and `LLM_REASONING_EFFORT` unset when using native OpenCode inputs (`model`, `providers` including `{}`, or `api-key`). `LLM_AGENT_CONCURRENT` works in both modes.
