@@ -1,0 +1,300 @@
+mod diff;
+mod github;
+mod opencode;
+mod process;
+mod publish;
+mod review;
+mod worker;
+
+use std::{
+    env,
+    io::{self, Write},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use review::ReviewArtifact;
+
+// CLIのコマンドとオプション
+#[derive(Parser)]
+#[command(name = "sentinel")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    #[command(about = "Review the committed changes from the merge base to the head ref")]
+    Review {
+        #[arg(long, env = "SENTINEL_BASE", value_name = "REF")]
+        base: String,
+        #[arg(
+            long,
+            env = "SENTINEL_HEAD",
+            value_name = "REF",
+            default_value = "HEAD"
+        )]
+        head: String,
+        // 入力値のオプション誤認とヘルプでの表示の防止
+        #[arg(
+            long,
+            env = env_unless_empty("SENTINEL_MODEL"),
+            value_name = "PROVIDER/MODEL[#VARIANT]",
+            hide_env_values = true,
+            allow_hyphen_values = true
+        )]
+        model: Option<String>,
+        #[arg(
+            long,
+            env = env_unless_empty("SENTINEL_PROVIDERS"),
+            value_name = "JSON",
+            hide_env_values = true,
+            allow_hyphen_values = true,
+            help = "Trusted OpenCode v2 providers map as a JSON object (max 64 KiB)"
+        )]
+        providers: Option<String>,
+        #[arg(
+            long,
+            env = env_unless_empty("LLM_API_URL"),
+            value_name = "URL",
+            hide_env_values = true,
+            allow_hyphen_values = true,
+            help = "HTTP(S) base URL or full endpoint matching the API type"
+        )]
+        llm_api_url: Option<String>,
+        #[arg(
+            long,
+            env = env_unless_empty("LLM_MODEL_ID"),
+            value_name = "ID",
+            hide_env_values = true,
+            allow_hyphen_values = true,
+            help = "Model ID sent to the configured API"
+        )]
+        llm_model_id: Option<String>,
+        #[arg(
+            long,
+            env = env_unless_empty("LLM_API_TYPE"),
+            value_enum,
+            help = "API type (defaults to completions in API mode)"
+        )]
+        llm_api_type: Option<opencode::ApiType>,
+        #[arg(
+            long,
+            env = env_unless_empty("LLM_REASONING_EFFORT"),
+            value_enum,
+            help = "Reasoning effort override for the configured API and model"
+        )]
+        llm_reasoning_effort: Option<opencode::ReasoningEffort>,
+        #[arg(
+            long,
+            env = env_unless_empty("LLM_AGENT_CONCURRENT"),
+            value_name = "N",
+            default_value = "1",
+            value_parser = positive_concurrency,
+            help = "Maximum concurrent OpenCode review sessions (positive integer)"
+        )]
+        llm_agent_concurrent: NonZeroUsize,
+        #[arg(
+            long,
+            env = "SENTINEL_TIMEOUT_SECONDS",
+            value_name = "SECONDS",
+            default_value = "120"
+        )]
+        timeout_seconds: NonZeroU32,
+        #[arg(long, env = "SENTINEL_FORMAT", value_enum, default_value = "json")]
+        format: Format,
+        #[arg(
+            long,
+            env = "SENTINEL_ARTIFACT",
+            value_name = "PATH",
+            help = "Write a new review artifact with resolved base and head commits"
+        )]
+        artifact: Option<PathBuf>,
+    },
+    #[command(about = "Publish a review artifact as pull request comments")]
+    Publish {
+        #[arg(long, env = "GITHUB_REPOSITORY", value_name = "OWNER/REPO")]
+        repository: String,
+        #[arg(long, env = "SENTINEL_PR_NUMBER", value_name = "N")]
+        pr_number: NonZeroU64,
+        #[arg(long, env = "SENTINEL_REVIEW_FILE", value_name = "PATH")]
+        review_file: PathBuf,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum Format {
+    Json,
+}
+
+// 空の環境変数を未指定とする引数定義
+fn env_unless_empty(name: &'static str) -> Option<&'static str> {
+    env::var_os(name)
+        .is_none_or(|value| !value.is_empty())
+        .then_some(name)
+}
+
+// 並行数の十進数字と正の範囲の検証
+fn positive_concurrency(value: &str) -> Result<NonZeroUsize, &'static str> {
+    const INVALID: &str = "expected a positive integer";
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(INVALID);
+    }
+    value.parse().map_err(|_| INVALID)
+}
+
+// レビューと公開コマンドの振り分け
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Review {
+            base,
+            head,
+            model,
+            providers,
+            llm_api_url,
+            llm_model_id,
+            llm_api_type,
+            llm_reasoning_effort,
+            llm_agent_concurrent,
+            timeout_seconds,
+            format: Format::Json,
+            artifact,
+        } => run_review(
+            &base,
+            &head,
+            opencode::Config::new(
+                model,
+                providers.as_deref(),
+                opencode::LlmOptions {
+                    url: llm_api_url.as_deref(),
+                    model_id: llm_model_id.as_deref(),
+                    api_key: env::var_os("LLM_API_KEY"),
+                    api_type: llm_api_type,
+                    reasoning_effort: llm_reasoning_effort,
+                },
+                env::var_os(opencode::PROVIDER_API_KEY_ENV),
+            )?,
+            llm_agent_concurrent,
+            Duration::from_secs(u64::from(timeout_seconds.get())),
+            artifact.as_deref(),
+        ),
+        Command::Publish {
+            repository,
+            pr_number,
+            review_file,
+        } => publish::run(&repository, pr_number, &review_file),
+    }
+}
+
+// コミット差分のレビューと結果の出力
+fn run_review(
+    base: &str,
+    head: &str,
+    config: opencode::Config,
+    concurrency: NonZeroUsize,
+    timeout: Duration,
+    artifact_path: Option<&Path>,
+) -> Result<()> {
+    // コミット差分と解決済み指摘の取得
+    let change = diff::committed_diff(&env::current_dir()?, base, head)?;
+    let resolved = if change.patch.is_empty() {
+        Vec::new()
+    } else {
+        github::resolved_comments(&change.base, &change.head).unwrap_or_else(|_| {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Warning: resolved comment lookup failed; continuing without history."
+            );
+            Vec::new()
+        })
+    };
+
+    // 独立セッションの結果集約と解決済み指摘の除外
+    let mut review = worker::review_patch(&change.patch, concurrency, |patch| {
+        opencode::run(&review::prompt(patch, &resolved)?, &config, timeout)
+    })?;
+    if let Err(error) = review.suppress_resolved(&change.patch, &resolved, |prompt| {
+        opencode::run(prompt, &config, timeout)
+    }) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Warning: resolved finding comparison skipped: {error}; keeping all findings."
+        );
+    }
+
+    // 成果物の任意出力とレビュー結果の標準出力
+    let artifact = ReviewArtifact {
+        base: change.base,
+        head: change.head,
+        review,
+    };
+    if let Some(path) = artifact_path {
+        write_artifact(path, &artifact)?;
+    }
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        serde_json::to_string(&artifact.review)?
+    )?;
+    Ok(())
+}
+
+// 上書きと書きかけの公開を防ぐ成果物の保存
+fn write_artifact(path: &Path, artifact: &ReviewArtifact) -> Result<()> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(directory)
+        .context("could not create a temporary review artifact")?;
+    serde_json::to_writer(&mut file, artifact).context("could not write the review artifact")?;
+    file.persist_noclobber(path)
+        .context("could not save the review artifact")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use review::Review;
+
+    // 並行数ゼロのCLI入力拒否
+    #[test]
+    fn rejects_zero_review_concurrency() {
+        let error = Cli::try_parse_from([
+            "sentinel",
+            "review",
+            "--base=HEAD",
+            "--llm-agent-concurrent=0",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    // 成果物の新規作成と上書き拒否の確認
+    #[test]
+    fn writes_only_new_artifact_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.json");
+        let mut artifact = ReviewArtifact {
+            base: "a".repeat(40),
+            head: "b".repeat(40),
+            review: Review::default(),
+        };
+        write_artifact(&path, &artifact).unwrap();
+        let input = fs::read_to_string(&path).unwrap();
+        assert_eq!(ReviewArtifact::parse(&input).unwrap().head, artifact.head);
+
+        artifact.head = "c".repeat(40);
+        assert!(write_artifact(&path, &artifact).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    }
+}

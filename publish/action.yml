@@ -1,0 +1,57 @@
+name: Publish Sentinel Review
+description: Publish Sentinel findings as pull request review comments
+
+inputs:
+  review-file:
+    description: Path to the review artifact
+    required: true
+  github-token:
+    description: GitHub token with pull-requests write permission
+    required: true
+  pr-number:
+    description: Pull request number
+    required: true
+  repository:
+    description: GitHub repository in OWNER/REPO form
+    required: false
+    default: ${{ github.repository }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Sentinel
+      id: setup
+      shell: bash
+      working-directory: ${{ github.action_path }}/..
+      run: |
+        set -euo pipefail
+
+        if ! command -v gh >/dev/null; then
+          printf '::error::Publishing a Sentinel review requires gh\n'
+          exit 1
+        fi
+
+        # 信頼済みActionソースからのビルドと専用ディレクトリへの導入
+        tools=$(mktemp -d "$RUNNER_TEMP/sentinel-publish.XXXXXXXXXX")
+        cargo install --path . --locked --root "$tools"
+        printf 'tools=%s\n' "$tools" >> "$GITHUB_OUTPUT"
+
+    - name: Publish pull request review
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        SENTINEL_TOOLS: ${{ steps.setup.outputs.tools }}
+        SENTINEL_REPOSITORY: ${{ inputs.repository }}
+        SENTINEL_PR_NUMBER: ${{ inputs.pr-number }}
+        SENTINEL_REVIEW_FILE: ${{ inputs.review-file }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        # 保存済みの認証情報へのフォールバック防止
+        if [[ -z "${GH_TOKEN:+set}" ]]; then
+          printf '::error::The github-token input is required\n'
+          exit 1
+        fi
+
+        "$SENTINEL_TOOLS/bin/sentinel" publish --repository="$SENTINEL_REPOSITORY"

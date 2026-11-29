@@ -1,0 +1,142 @@
+name: Sentinel Review
+description: Review committed changes with OpenCode
+
+inputs:
+  base:
+    description: Git base ref
+    required: true
+  head:
+    description: Git head ref (defaults to HEAD)
+    required: false
+  LLM_API_TYPE:
+    description: API type (completions, responses, or anthropic)
+    required: false
+  LLM_API_URL:
+    description: HTTP(S) base URL or full endpoint URL matching LLM_API_TYPE
+    required: false
+  LLM_MODEL_ID:
+    description: Model ID sent to the configured API
+    required: false
+  LLM_API_KEY:
+    description: API key from GitHub Actions secrets if authentication is required
+    required: false
+  LLM_REASONING_EFFORT:
+    description: Reasoning effort override for the configured API and model
+    required: false
+  LLM_AGENT_CONCURRENT:
+    description: Maximum number of concurrent review sessions (positive integer)
+    required: false
+  model:
+    description: OpenCode model in provider/model[#variant] form
+    required: false
+  providers:
+    description: OpenCode native providers object as JSON (defaults to {})
+    required: false
+  api-key:
+    description: Provider API key from GitHub Actions secrets
+    required: false
+  timeout-seconds:
+    description: OpenCode review timeout in seconds (defaults to 120)
+    required: false
+  format:
+    description: Review output format (defaults to json)
+    required: false
+  working-directory:
+    description: Directory of the Git checkout to review
+    required: false
+    default: '.'
+
+outputs:
+  review-json:
+    description: Compact JSON review result
+    value: ${{ steps.review.outputs.review-json }}
+  review-file:
+    description: Absolute path to the review artifact on this runner
+    value: ${{ steps.review.outputs.review-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Sentinel and OpenCode
+      id: setup
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        SENTINEL_BASE: ${{ inputs.base }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "${SENTINEL_BASE:-}" ]]; then
+          printf '::error::The base input is required\n'
+          exit 1
+        fi
+
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64)
+            arch=x64
+            sha256=452912288f934d1771bd5bd0d8611ba3a6adc3db3ac3333c37facf373770ba66
+            ;;
+          Linux/ARM64)
+            arch=arm64
+            sha256=bf8d18dde87224629341ff398e76c7c17216b9b406affc728b6c1a5c136abf93
+            ;;
+          *)
+            printf '::error::Sentinel Review requires a Linux X64 or ARM64 runner\n'
+            exit 1
+            ;;
+        esac
+
+        tools=$(mktemp -d "$RUNNER_TEMP/sentinel-review.XXXXXXXXXX")
+        archive="$tools/opencode.tar.gz"
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+          --output "$archive" \
+          "https://github.com/anomalyco/opencode/releases/download/v2.4.2/opencode-linux-$arch.tar.gz"
+        printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check -
+        mkdir "$tools/bin"
+        tar -xzf "$archive" -C "$tools/bin"
+        test -x "$tools/bin/opencode"
+
+        cargo install --path . --locked --root "$tools"
+        printf 'tools=%s\n' "$tools" >> "$GITHUB_OUTPUT"
+
+    - name: Review changes
+      id: review
+      shell: bash
+      working-directory: ${{ inputs.working-directory || '.' }}
+      env:
+        SENTINEL_TOOLS: ${{ steps.setup.outputs.tools }}
+        SENTINEL_BASE: ${{ inputs.base }}
+        SENTINEL_HEAD: ${{ inputs.head }}
+        SENTINEL_PR_NUMBER: ${{ github.event.pull_request.number }}
+        GH_TOKEN: ${{ github.token }}
+        LLM_API_TYPE: ${{ inputs.LLM_API_TYPE }}
+        LLM_API_URL: ${{ inputs.LLM_API_URL }}
+        LLM_MODEL_ID: ${{ inputs.LLM_MODEL_ID }}
+        LLM_API_KEY: ${{ inputs.LLM_API_KEY }}
+        LLM_REASONING_EFFORT: ${{ inputs.LLM_REASONING_EFFORT }}
+        LLM_AGENT_CONCURRENT: ${{ inputs.LLM_AGENT_CONCURRENT }}
+        SENTINEL_MODEL: ${{ inputs.model }}
+        SENTINEL_PROVIDERS: ${{ inputs.providers }}
+        SENTINEL_PROVIDER_API_KEY: ${{ inputs.api-key }}
+        SENTINEL_TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        SENTINEL_FORMAT: ${{ inputs.format }}
+      run: |
+        set -euo pipefail
+
+        # 空の任意入力の除去
+        for name in LLM_API_TYPE LLM_API_URL LLM_MODEL_ID LLM_API_KEY \
+          LLM_REASONING_EFFORT LLM_AGENT_CONCURRENT \
+          SENTINEL_HEAD SENTINEL_MODEL SENTINEL_PROVIDERS SENTINEL_PROVIDER_API_KEY \
+          SENTINEL_TIMEOUT_SECONDS SENTINEL_FORMAT; do
+          [[ -n "${!name:-}" ]] || unset "$name"
+        done
+
+        export PATH="$SENTINEL_TOOLS/bin:$PATH"
+        # 非公開の一時ディレクトリへのレビュー成果物の保存
+        review=$("$SENTINEL_TOOLS/bin/sentinel" review --artifact "$SENTINEL_TOOLS/review.json")
+        if [[ -z "$review" || "$review" == *$'\n'* || "$review" == *$'\r'* ]]; then
+          printf '::error::Sentinel did not return single-line JSON\n'
+          exit 1
+        fi
+        printf 'review-json=%s\n' "$review" >> "$GITHUB_OUTPUT"
+        printf 'review-file=%s\n' "$SENTINEL_TOOLS/review.json" >> "$GITHUB_OUTPUT"

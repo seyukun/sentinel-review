@@ -1,0 +1,123 @@
+name: Sentinel Review
+
+on:
+  workflow_call:
+    inputs:
+      LLM_API_TYPE:
+        description: API type (completions, responses, or anthropic)
+        type: string
+        required: false
+      LLM_API_URL:
+        description: HTTP(S) base URL or full endpoint URL matching LLM_API_TYPE
+        type: string
+        required: false
+      LLM_MODEL_ID:
+        description: Model ID sent to the configured API
+        type: string
+        required: false
+      LLM_REASONING_EFFORT:
+        description: Reasoning effort override for the configured API and model
+        type: string
+        required: false
+      LLM_AGENT_CONCURRENT:
+        description: Maximum number of concurrent review sessions (positive integer)
+        type: number
+        required: false
+        default: 1
+      model:
+        description: OpenCode model in provider/model[#variant] form
+        type: string
+        required: false
+      providers:
+        description: OpenCode native providers object as JSON
+        type: string
+      timeout-seconds:
+        description: OpenCode review timeout, as a positive integer in seconds
+        type: number
+        default: 120
+    secrets:
+      LLM_API_KEY:
+        description: API key for the configured API if authentication is required
+        required: false
+      api-key:
+        description: OpenCode provider API key
+        required: false
+
+jobs:
+  review:
+    # GHES での呼び出し元リポジトリへのフォールバック防止
+    if: >-
+      github.server_url == 'https://github.com' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      # 呼び出されたワークフローと同じコミットの Sentinel
+      - name: Check out Sentinel
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: sentinel
+          persist-credentials: false
+      - name: Check out pull request
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pull-request
+          fetch-depth: 0
+          persist-credentials: false
+      - id: review
+        uses: ./sentinel
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          LLM_API_TYPE: ${{ inputs.LLM_API_TYPE }}
+          LLM_API_URL: ${{ inputs.LLM_API_URL }}
+          LLM_MODEL_ID: ${{ inputs.LLM_MODEL_ID }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_REASONING_EFFORT: ${{ inputs.LLM_REASONING_EFFORT }}
+          LLM_AGENT_CONCURRENT: ${{ inputs.LLM_AGENT_CONCURRENT }}
+          model: ${{ inputs.model }}
+          providers: ${{ inputs.providers }}
+          timeout-seconds: ${{ inputs.timeout-seconds }}
+          api-key: ${{ secrets.api-key }}
+          working-directory: pull-request
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sentinel-review-${{ github.run_attempt }}-${{ job.check_run_id }}
+          path: ${{ steps.review.outputs.review-file }}
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: review
+    if: needs.review.outputs.artifact-id != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out Sentinel
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: sentinel
+          persist-credentials: false
+      - id: result
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.review.outputs.artifact-id }}
+          path: ${{ runner.temp }}/sentinel-result
+      - uses: ./sentinel/publish
+        with:
+          pr-number: ${{ github.event.pull_request.number }}
+          review-file: ${{ steps.result.outputs.download-path }}/review.json
+          github-token: ${{ github.token }}
