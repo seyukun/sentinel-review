@@ -4,7 +4,7 @@
 
 **AI writes. Sentinel guards.**
 
-Sentinel Review catches design and maintenance problems that are easy to miss in a locally correct change: blurred responsibilities, duplicate implementations, and unnecessary complexity. It can group changed folders by role and review each group in an isolated session.
+Sentinel Review catches design and maintenance problems that are easy to miss in a locally correct change: blurred responsibilities, duplicate implementations, and unnecessary complexity. It can group changed folders by role and review each group in one or more isolated sessions.
 
 ## GitHub Actions
 
@@ -133,7 +133,9 @@ In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates t
 
 When the diff touches multiple folders, Sentinel asks the model once to group them by responsibility, using changed file paths and short samples from the diff. It can separate nested folders such as `src/ui` and `src/api`. Files at the repository root start as one group. A change to just one folder skips the grouping call.
 
-Each group runs in its own OpenCode process with only its diff. `LLM_AGENT_CONCURRENT` controls how many sessions run at once: the default `1` reviews the groups in sequence, and `2` runs up to two at a time. Sentinel checks that the plan covers every changed folder exactly once. If planning fails, it reviews each changed folder separately. If the diff cannot be split safely or a review session fails, Sentinel reports an error.
+Sentinel checks that the plan covers every changed folder exactly once. If planning fails, each changed folder becomes its own group. Sentinel splits groups larger than 64 KiB into whole-file batches, with a fixed target of 64 KiB of patch text per session. The batches cover the entire diff without mixing roles or truncating files. A single file whose patch exceeds 64 KiB is reviewed alone and may still exceed the provider's limit.
+
+Each session runs in its own OpenCode process with only its assigned patch. `LLM_AGENT_CONCURRENT` controls how many sessions run at once: the default `1` runs them in sequence, and `2` runs up to two at a time. If the diff cannot be split safely or a review session fails, Sentinel reports an error.
 
 The review action exposes `review-file` for the findings and their proposed matches, and `review-json` for the fresh findings before publication. The publish job uses the current threads to decide what to post, edit, or resolve.
 
@@ -173,12 +175,12 @@ Sentinel reviews committed changes from the merge base to the head. JSON goes to
 ### Implementation
 
 1. Resolve both refs to commits and collect a bounded Git patch. Return an empty review without starting OpenCode when there is no diff.
-2. Group changed folders by role before starting the reviews. Send the review instructions and the assigned patch on stdin to `opencode run --standalone`. Each session uses a temporary workspace with project discovery and agent tools disabled.
+2. Group changed folders by role and split large groups at file boundaries. Send the review instructions and the assigned patch on stdin to `opencode run --standalone`. Each session uses a temporary workspace with project discovery and agent tools disabled.
 3. Validate and combine the results in Rust. Report execution or validation failures on stderr with a nonzero exit code.
 
 The [OpenCode SDK](https://opencode.ai/docs/build/sdk/) and [HTTP client](https://opencode.ai/docs/build/client/) are TypeScript packages (`@opencode/sdk` and `@opencode/client`). Rust uses the [official CLI](https://opencode.ai/docs/cli/commands/#run) instead of hosting a server and managing its session API. Its JSONL stream describes run events, not the findings schema: Sentinel checks the outcome, extracts the assistant text, and validates it separately. The OpenCode version is pinned to that event contract.
 
-The local review validates each finding's shape and checks that its file belongs to the assigned group. The publish action checks its location against GitHub's PR diff. Cross-group review, repository-wide context, and merge gates are later milestones.
+The local review validates each finding's shape and checks that its file was assigned to the session. The publish action checks its location against GitHub's PR diff. Cross-group review, repository-wide context, and merge gates are later milestones.
 
 ### Trust boundary
 

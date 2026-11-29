@@ -14,6 +14,9 @@ use serde::Serialize;
 
 use crate::review::Review;
 
+// shortcut: ファイル単位で64 KiBを目安に分割、単一ファイルで制限に達する場合はハンク単位の分割を検討
+const PATCH_TARGET: usize = 64 * 1024;
+
 // 成果物の上限に余裕を持たせるモデル応答の合計バイト上限
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 
@@ -65,10 +68,11 @@ pub(crate) fn review_patch(
             // shortcut: 分類失敗時の再試行なしの直近ディレクトリ別レビュー、障害多発時の再試行条件の検討
             let _ = writeln!(
                 io::stderr().lock(),
-                "Warning: folder role planning skipped or failed; using one review scope per changed directory."
+                "Warning: folder role planning skipped or failed; grouping by changed directory."
             );
         }
     }
+    let scopes = split_large_scopes(scopes).context("Cannot safely batch the Git diff by file")?;
     review_scopes(&scopes, concurrency.get(), run)
 }
 
@@ -263,6 +267,51 @@ fn merge_groups(mut scopes: Vec<Scope>, groups: Vec<Vec<usize>>) -> Vec<Scope> {
         .collect()
 }
 
+fn split_large_scopes(scopes: Vec<Scope>) -> Option<Vec<Scope>> {
+    let mut sessions = Vec::new();
+    for scope in scopes {
+        if scope.patch.len() <= PATCH_TARGET {
+            sessions.push(scope);
+            continue;
+        }
+
+        let patch = &scope.patch;
+        let mut batch = Scope::default();
+        let mut file_start = 0;
+        let mut path = None;
+        // 差分末尾も区切りとして扱い、最後のファイルを確定する
+        let boundaries = std::iter::once(0).chain(
+            patch
+                .match_indices("\ndiff --git ")
+                .map(|(index, _)| index + 1),
+        );
+        for end in boundaries.chain(std::iter::once(patch.len())) {
+            let next_path = if end == patch.len() {
+                None
+            } else {
+                let (header, _) = patch[end..].strip_prefix("diff --git ")?.split_once('\n')?;
+                Some(file_path(header)?)
+            };
+            // Gitの型変更で続けて現れる同じファイルのセクションをまとめる
+            if path == next_path {
+                continue;
+            }
+            if let Some(path) = path {
+                let file_patch = &patch[file_start..end];
+                if !batch.patch.is_empty() && batch.patch.len() + file_patch.len() > PATCH_TARGET {
+                    sessions.push(std::mem::take(&mut batch));
+                }
+                batch.patch.push_str(file_patch);
+                batch.files.insert(path);
+            }
+            path = next_path;
+            file_start = end;
+        }
+        sessions.push(batch);
+    }
+    Some(sessions)
+}
+
 // 固定数のワーカーでのレビューとスコープ順の結合
 fn review_scopes(
     scopes: &[Scope],
@@ -284,7 +333,14 @@ fn review_scopes(
             let Some(scope) = scopes.get(index) else {
                 return Ok::<_, anyhow::Error>(reports);
             };
-            let response = run(&scope.patch, &scope.files)?;
+            let response = run(&scope.patch, &scope.files).with_context(|| {
+                format!(
+                    "OpenCode review session {}/{} failed ({} patch bytes)",
+                    index + 1,
+                    scopes.len(),
+                    scope.patch.len()
+                )
+            })?;
             {
                 let mut left = remaining.lock().unwrap();
                 ensure!(
@@ -526,6 +582,98 @@ mod tests {
         );
     }
 
+    // 役割を混ぜず、型変更を含む全ファイルの差分を欠落や重複なく割り当てる
+    #[test]
+    fn splits_large_roles_at_file_boundaries() {
+        let file_patch = |file: &str, lines| {
+            format!(
+                "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n\
+                 @@ -1 +1,{lines} @@\n-old\n{}@@ -10 +{} @@\n-before\n+after\n",
+                "+日\n".repeat(lines),
+                lines + 9
+            )
+        };
+        let first = file_patch("src/a", 3_000);
+        let related = file_patch("tests/a", 5_000);
+        let next = file_patch("tests/b", 5_500);
+        let large = format!(
+            "diff --git a/src/types/link b/src/types/link\ndeleted file mode 100644\n\
+             --- a/src/types/link\n+++ /dev/null\n@@ -1,14000 +0,0 @@\n{}\
+             diff --git a/src/types/link b/src/types/link\nnew file mode 120000\n\
+             --- /dev/null\n+++ b/src/types/link\n@@ -0,0 +1 @@\n+target\n\\ No newline at end of file\n",
+            "-old\n".repeat(14_000)
+        );
+        let tail = "diff --git a/src/types/end b/src/types/end\n";
+        let ui = "diff --git a/ui/panel b/ui/panel\n";
+        let docs = "diff --git a/docs/intro b/docs/intro\n";
+        let first_batch = format!("{first}{related}");
+        let expected: [(&str, &[&str]); 6] = [
+            (&first_batch, &["src/a", "tests/a"]),
+            (&next, &["tests/b"]),
+            (&large, &["src/types/link"]),
+            (tail, &["src/types/end"]),
+            (ui, &["ui/panel"]),
+            (docs, &["docs/intro"]),
+        ];
+        let calls = AtomicUsize::new(0);
+        review_patch(
+            &[first.as_str(), ui, &related, &next, &large, tail, docs].concat(),
+            NonZeroUsize::MIN,
+            |_| Ok("[[4],[3,2,0],[1]]".to_owned()),
+            |patch, files| {
+                let (expected_patch, expected_files) = expected[calls.fetch_add(1, Relaxed)];
+                assert!(
+                    patch == expected_patch,
+                    "unexpected patch bytes: {}",
+                    patch.len()
+                );
+                assert!(
+                    files
+                        .iter()
+                        .map(String::as_str)
+                        .eq(expected_files.iter().copied())
+                );
+                Ok(EMPTY_REVIEW.to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.load(Relaxed), expected.len());
+    }
+
+    // 単一フォルダでも分割し、失敗したセッションの番号と担当差分のサイズを報告する
+    #[test]
+    fn reports_failed_session_in_a_split_single_directory() {
+        let header = "diff --git a/src/first b/src/first\n@@ -0,0 +1 @@\n";
+        let first = format!("{header}+{}\n", "x".repeat(64 * 1024 - header.len() - 2));
+        let second = "diff --git a/src/second b/src/second\n";
+        let error = review_patch(
+            &format!("{first}{second}"),
+            NonZeroUsize::MIN,
+            |_| unreachable!(),
+            |patch, files| {
+                if files.contains("src/first") {
+                    assert!(patch == first, "unexpected patch bytes: {}", patch.len());
+                    assert_eq!(files.len(), 1);
+                    Ok(EMPTY_REVIEW.to_owned())
+                } else {
+                    assert_eq!(patch, second);
+                    assert_eq!(files, &BTreeSet::from(["src/second".to_owned()]));
+                    Err(anyhow!("OpenCode review timed out"))
+                }
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "OpenCode review session 2/2 failed ({} patch bytes)",
+                second.len()
+            )
+        );
+        assert_eq!(error.root_cause().to_string(), "OpenCode review timed out");
+    }
+
     // 分類応答の不備と実行失敗時の直近ディレクトリ別フォールバック
     #[test]
     fn keeps_directories_separate_when_planning_fails() {
@@ -578,32 +726,33 @@ mod tests {
     // 分類用JSONの合計バイト上限でのモデル呼び出しの省略
     #[test]
     fn skips_planner_when_metadata_exceeds_budget() {
-        let mut large = String::new();
         let name = "x".repeat(224);
-        for index in 0..150 {
-            let path = format!("large/{name}{index}");
-            writeln!(large, "diff --git a/{path} b/{path}").unwrap();
-        }
-        let other = "diff --git a/other/file b/other/file\n";
+        let patches = ["first", "second"].map(|dir| {
+            let mut patch = String::new();
+            for index in 0..75 {
+                let path = format!("{dir}/{name}{index}");
+                writeln!(patch, "diff --git a/{path} b/{path}").unwrap();
+            }
+            patch
+        });
         let calls = AtomicUsize::new(0);
         review_patch(
-            &format!("{large}{other}"),
-            TWO,
+            &patches.concat(),
+            NonZeroUsize::MIN,
             |_| unreachable!(),
             |patch, files| {
-                if files.contains("other/file") {
-                    assert_eq!(patch, other);
-                    assert_eq!(files.len(), 1);
-                } else {
-                    assert_eq!(patch, large);
-                    assert_eq!(files.len(), 150);
-                }
-                calls.fetch_add(1, Relaxed);
+                let index = calls.fetch_add(1, Relaxed);
+                assert!(
+                    patch == patches[index],
+                    "unexpected patch bytes: {}",
+                    patch.len()
+                );
+                assert_eq!(files.len(), 75);
                 Ok(EMPTY_REVIEW.to_owned())
             },
         )
         .unwrap();
-        assert_eq!(calls.load(Relaxed), 2);
+        assert_eq!(calls.load(Relaxed), patches.len());
     }
 
     // 別スコープに割り当てたファイルへの指摘の拒否
