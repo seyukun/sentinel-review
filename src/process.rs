@@ -1,5 +1,5 @@
 use std::{
-    io::ErrorKind,
+    io::{ErrorKind, sink},
     time::{Duration, Instant},
 };
 
@@ -13,6 +13,17 @@ pub(crate) fn capture(
     timeout: Duration,
     limit: usize,
 ) -> Result<Vec<u8>> {
+    capture_with_summary(exec, operation, timeout, limit, |_| None)
+}
+
+// 途中の出力は失敗時の診断にだけ使い、結果として返さない
+pub(crate) fn capture_with_summary(
+    exec: Exec,
+    operation: &str,
+    timeout: Duration,
+    limit: usize,
+    summarize: impl FnOnce(&[u8]) -> Option<String>,
+) -> Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let mut job = exec
@@ -23,33 +34,42 @@ pub(crate) fn capture(
         .map_err(|err| anyhow!("could not start {operation} ({:?})", err.kind()))?;
 
     // 同じ期限内での出力読み取りと子プロセス終了待ち
-    let result = (|| {
-        let (stdout, _) = job
-            .communicate()
-            .and_then(|comm| comm.limit_time(remaining()).limit_size(limit).read())
+    let mut stdout = Vec::new();
+    let result = (|| -> Result<()> {
+        job.communicate()
+            .and_then(|comm| {
+                comm.limit_time(remaining())
+                    .limit_size(limit)
+                    .read_to(&mut stdout, sink())
+            })
             .map_err(|error| match error.kind() {
-                ErrorKind::TimedOut => anyhow!("{operation} timed out"),
+                ErrorKind::TimedOut => anyhow!("{operation} timed out during communication"),
                 _ => anyhow!("could not communicate with {operation}"),
             })?;
         ensure!(
             stdout.len() < limit,
             "{operation} stdout reached the {limit} byte limit"
         );
+        let exit_timeout = || format!("{operation} timed out waiting for process exit");
         let time_left = remaining();
-        ensure!(!time_left.is_zero(), "{operation} timed out");
+        ensure!(!time_left.is_zero(), exit_timeout());
         let status = job
             .wait_timeout(time_left)
             .map_err(|_| anyhow!("could not wait for {operation}"))?
-            .with_context(|| format!("{operation} timed out"))?;
+            .with_context(exit_timeout)?;
         ensure!(status.success(), "{operation} failed ({status})");
-        Ok(stdout)
+        Ok(())
     })();
     // 異常時の子プロセス停止と回収
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = job.kill();
         let _ = job.wait();
+        return Err(match summarize(&stdout) {
+            Some(summary) => error.context(summary),
+            None => error,
+        });
     }
-    result
+    Ok(stdout)
 }
 
 #[cfg(all(test, unix))]
@@ -59,18 +79,21 @@ mod tests {
     // 読み取りとプロセス終了待ちに対する期限の確認
     #[test]
     fn deadline_bounds_reading_and_waiting_for_exit() {
-        for script in ["exec /bin/sleep 10", "exec 1>&-; exec /bin/sleep 10"] {
+        for (script, phase) in [
+            ("exec /bin/sleep 10", "during communication"),
+            ("exec /bin/sleep 10 >/dev/null", "waiting for process exit"),
+        ] {
             let start = Instant::now();
             let error = capture(
                 Exec::cmd("/bin/sh")
                     .args(["-c", script])
                     .stdin(Redirection::Null),
                 "test process",
-                Duration::from_millis(100),
+                Duration::from_secs(1),
                 1024,
             )
             .unwrap_err();
-            assert!(error.to_string().contains("test process timed out"));
+            assert_eq!(error.to_string(), format!("test process timed out {phase}"));
             assert!(start.elapsed() < Duration::from_secs(5));
         }
     }

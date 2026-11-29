@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use subprocess::{Exec, Redirection};
 
-use crate::process::capture;
+use crate::process::{capture, capture_with_summary};
 
 // OpenCode実行時の制限と認証用環境変数
 const PROVIDERS_LIMIT: usize = 64 * 1024;
@@ -133,7 +133,14 @@ pub(crate) fn run(prompt: &str, config: &Config, timeout: Duration) -> Result<St
         exec = exec.env(PROVIDER_API_KEY_ENV, key);
     }
     // 異常時のCLI停止によるスタンドアロンサーバーのstdioリース解放
-    parse_events(&capture(exec, "OpenCode review", timeout, REVIEW_LIMIT)?)
+    capture_review(exec, timeout)
+}
+
+fn capture_review(exec: Exec, timeout: Duration) -> Result<String> {
+    let stdout = capture_with_summary(exec, "OpenCode review", timeout, REVIEW_LIMIT, |stdout| {
+        Some(summarize_events(stdout))
+    })?;
+    parse_events(&stdout)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -413,6 +420,52 @@ enum RetryEvent {
         _next_retry_at: u64,
         error: Map<String, Value>,
     },
+}
+
+// 改行まで取得したイベントから種類と許可済みのエラー分類だけを集計する
+fn summarize_events(stdout: &[u8]) -> String {
+    let (mut starts, mut texts, mut finishes, mut retries, mut errors) = (0, 0, 0, 0, 0);
+    let mut last_error_class = "none";
+    for line in stdout.split_inclusive(|&byte| byte == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let kind = event.get("type").and_then(Value::as_str);
+        match kind {
+            Some("step_start") => starts += 1,
+            Some("text") => texts += 1,
+            Some("step_finish") => finishes += 1,
+            Some("retry" | "error") => {
+                if kind == Some("retry") {
+                    retries += 1;
+                } else {
+                    errors += 1;
+                }
+                let class = event.pointer("/error/type").and_then(Value::as_str);
+                last_error_class = [
+                    "provider.rate-limit",
+                    "provider.transport",
+                    "provider.timeout",
+                    "provider.internal",
+                    "provider.invalid-output",
+                    "provider.invalid-request",
+                    "provider.auth",
+                    "provider.quota",
+                ]
+                .into_iter()
+                .find(|known| Some(*known) == class)
+                .unwrap_or("other");
+            }
+            _ => {}
+        }
+    }
+    format!(
+        "OpenCode stdout events: step_start={starts}, text={texts}, step_finish={finishes}, \
+         retry={retries}, error={errors}; last retry/error class={last_error_class}"
+    )
 }
 
 // 単一の完了済み応答からのテキスト抽出
@@ -1035,6 +1088,51 @@ mod tests {
         r#"{"type":"retry","timestamp":2,"sessionID":"ses_1","messageID":"msg_1","attempt":2,"nextRetryAt":2002,"error":{"type":"provider.rate-limit","message":"private-marker","status":429}}"#,
         "\n"
     );
+
+    // 通信中、終了待ち、異常終了のいずれでも応答を返さず安全な診断だけを残す
+    #[cfg(unix)]
+    #[test]
+    fn captures_only_safe_diagnostics_on_timeout_or_failure() {
+        let output = format!("{START}{RETRY}{TEXT}{STOP}");
+        for (command, cause) in [
+            ("exec /bin/sleep 10", "timed out during communication"),
+            (
+                "exec /bin/sleep 10 >/dev/null",
+                "timed out waiting for process exit",
+            ),
+            ("exit 7", "failed (exit code 7)"),
+        ] {
+            let script = format!(r#"printf '%s' "$1"; printf '%s' private-stderr >&2; {command}"#);
+            let error = capture_review(
+                Exec::cmd("/bin/sh")
+                    .args(["-c", &script, "fixture", &output])
+                    .stdin(Redirection::Null),
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "OpenCode stdout events: step_start=1, text=1, step_finish=1, \
+                     retry=1, error=0; last retry/error class=provider.rate-limit: OpenCode review {cause}"
+                )
+            );
+        }
+    }
+
+    // 未知の種類やエラー分類、改行前に途切れた末尾を非表示にする
+    #[test]
+    fn summarizes_only_complete_events_and_allow_listed_classes() {
+        let unknown = r#"{"type":"private-kind","error":{"type":"provider.transport"}}"#;
+        let error =
+            r#"{"type":"error","error":{"type":"private-class","message":"private-marker"}}"#;
+        let output = format!("{RETRY}{unknown}\n{error}\n{}", RETRY.trim_end());
+        assert_eq!(
+            summarize_events(output.as_bytes()),
+            "OpenCode stdout events: step_start=0, text=0, step_finish=0, \
+             retry=1, error=1; last retry/error class=other"
+        );
+    }
 
     // 完了通知後の補完を含むテキストの結合確認
     #[test]
