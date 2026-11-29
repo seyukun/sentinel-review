@@ -1,6 +1,13 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::{borrow::Cow, collections::BTreeMap, env, ffi::OsString, fs, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    env,
+    ffi::OsString,
+    fs,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ValueEnum;
@@ -390,37 +397,97 @@ enum PartContent {
     StepFinish { reason: String },
 }
 
+// OpenCode v2.4.2 の再試行通知には part がない
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum RetryEvent {
+    Retry {
+        #[serde(rename = "sessionID")]
+        session_id: String,
+        #[serde(rename = "messageID")]
+        message_id: String,
+        attempt: u64,
+        #[serde(rename = "timestamp")]
+        _timestamp: u64,
+        #[serde(rename = "nextRetryAt")]
+        _next_retry_at: u64,
+        error: Map<String, Value>,
+    },
+}
+
 // 単一の完了済み応答からのテキスト抽出
 fn parse_events(stdout: &[u8]) -> Result<String> {
     let output =
         std::str::from_utf8(stdout).map_err(|_| anyhow!("OpenCode output is not UTF-8"))?;
     let mut turn = None;
+    let mut seen_messages = HashSet::new();
     let mut finished = false;
+    let mut last_retry = 0;
+    let mut retry_needs_fresh_message = None;
     let mut text = String::new();
     let invalid = "unsupported or malformed OpenCode review event";
+    let mismatched = "OpenCode review event IDs do not match the active session or message";
+    let unexpected = "unexpected OpenCode review event sequence";
 
     // 同一ターンのIDとイベント順の検証
     for line in output.lines() {
         ensure!(line.trim_start().starts_with('{'), "{invalid}");
-        let event: Event = serde_json::from_str(line).map_err(|_| anyhow!("{invalid}"))?;
+        let event: Event = match serde_json::from_str(line) {
+            Ok(event) => event,
+            Err(_) => {
+                let RetryEvent::Retry {
+                    session_id,
+                    message_id,
+                    attempt,
+                    error,
+                    ..
+                } = serde_json::from_str(line).map_err(|_| anyhow!("{invalid}"))?;
+                ensure!(
+                    error.get("type").is_some_and(Value::is_string)
+                        && error.get("message").is_some_and(Value::is_string),
+                    "{invalid}"
+                );
+                ensure!(
+                    turn.as_ref() == Some(&(session_id, message_id)),
+                    "{mismatched}"
+                );
+                ensure!(
+                    !finished && retry_needs_fresh_message != Some(true) && attempt > last_retry,
+                    "{unexpected}"
+                );
+                last_retry = attempt;
+                // 可視テキストが出た試行の再試行は別のメッセージで始まる
+                retry_needs_fresh_message = Some(!text.is_empty());
+                text.clear();
+                continue;
+            }
+        };
         let ids = (event.session_id, event.part.message_id);
+        let starts_after_retry = event.kind == "step_start" && retry_needs_fresh_message.is_some();
         ensure!(
             !ids.0.is_empty()
                 && !ids.1.is_empty()
                 && ids.0 == event.part.session_id
-                && turn.as_ref().is_none_or(|turn| *turn == ids),
-            "OpenCode review event IDs do not match one assistant turn"
+                && turn.as_ref().is_none_or(|turn| {
+                    turn.0 == ids.0 && (turn.1 == ids.1 || starts_after_retry)
+                }),
+            "{mismatched}"
         );
+        let can_continue = turn.is_some() && retry_needs_fresh_message != Some(true);
         match (event.kind.as_str(), event.part.content) {
-            ("step_start", PartContent::StepStart) if turn.is_none() => turn = Some(ids),
+            ("step_start", PartContent::StepStart) if turn.is_none() || starts_after_retry => {
+                ensure!(seen_messages.insert(ids.1.clone()), "{mismatched}");
+                turn = Some(ids);
+            }
             // step_finish後のテキスト補完への対応
-            ("text", PartContent::Text { text: chunk }) if turn.is_some() => text.push_str(&chunk),
-            ("step_finish", PartContent::StepFinish { reason }) if turn.is_some() && !finished => {
+            ("text", PartContent::Text { text: chunk }) if can_continue => text.push_str(&chunk),
+            ("step_finish", PartContent::StepFinish { reason }) if can_continue && !finished => {
                 ensure!(reason == "stop", "OpenCode review did not finish with stop");
                 finished = true;
             }
-            _ => bail!("unexpected OpenCode review event sequence"),
+            _ => bail!("{unexpected}"),
         }
+        retry_needs_fresh_message = None;
     }
 
     // 完了通知と空でない応答の確認
@@ -917,6 +984,11 @@ mod tests {
         r#"{"type":"step_finish","sessionID":"ses_1","part":{"sessionID":"ses_1","messageID":"msg_1","type":"step-finish","reason":"stop"}}"#,
         "\n"
     );
+    // OpenCode v2.4.2 の Responses フィクスチャで確認した再試行通知
+    const RETRY: &str = concat!(
+        r#"{"type":"retry","timestamp":2,"sessionID":"ses_1","messageID":"msg_1","attempt":2,"nextRetryAt":2002,"error":{"type":"provider.rate-limit","message":"private-marker","status":429}}"#,
+        "\n"
+    );
 
     // 完了通知後の補完を含むテキストの結合確認
     #[test]
@@ -933,6 +1005,68 @@ mod tests {
         }
         let output = format!("{START}{STOP}{TEXT}");
         assert_eq!(parse_events(output.as_bytes()).unwrap(), "assistant text");
+    }
+
+    // 同じメッセージでの再開と別メッセージでの再試行の両方で最終応答だけを取得する
+    #[test]
+    fn collects_only_the_successful_attempt_after_retries() {
+        let partial = TEXT.replace("assistant text", "unfinished text");
+        let interrupted = RETRY
+            .replace("provider.rate-limit", "provider.invalid-output")
+            .replace("429", "502");
+        let fresh = [START, TEXT, STOP].concat().replace("msg_1", "msg_2");
+        let retry_again = interrupted.replace(r#""attempt":2"#, r#""attempt":3"#);
+        for output in [
+            format!("{START}{RETRY}{TEXT}{STOP}"),
+            format!("{START}{RETRY}{STOP}{TEXT}"),
+            format!("{START}{partial}{interrupted}{fresh}"),
+            format!("{START}{RETRY}{partial}{retry_again}{fresh}"),
+        ] {
+            assert_eq!(parse_events(output.as_bytes()).unwrap(), "assistant text");
+        }
+    }
+
+    // 所属が違う再試行、再試行後の未完了、古いメッセージの混入を拒否する
+    #[test]
+    fn rejects_invalid_or_unfinished_retries() {
+        let fresh = [START, TEXT, STOP].concat().replace("msg_1", "msg_2");
+        let foreign = fresh.replace("ses_1", "ses_2");
+        let new_start = START.replace("msg_1", "msg_2");
+        let new_retry = RETRY
+            .replace("msg_1", "msg_2")
+            .replace(r#""attempt":2"#, r#""attempt":3"#);
+        for output in [
+            format!("{RETRY}{START}{TEXT}{STOP}"),
+            format!("{START}{}{TEXT}{STOP}", RETRY.replace("ses_1", "ses_2")),
+            format!("{START}{}{TEXT}{STOP}", RETRY.replace("msg_1", "msg_2")),
+            format!(
+                "{START}{}{TEXT}{STOP}",
+                RETRY.replace(r#""attempt":2"#, r#""attempt":0"#)
+            ),
+            format!(
+                "{START}{}{TEXT}{STOP}",
+                RETRY.replace(r#""timestamp":2,"#, "")
+            ),
+            format!(
+                "{START}{}{TEXT}{STOP}",
+                RETRY.replace(r#""error":{"#, r#""part":null,"error":{"#)
+            ),
+            format!("{START}{RETRY}{RETRY}{TEXT}{STOP}"),
+            format!("{START}{TEXT}{STOP}{RETRY}{fresh}"),
+            format!("{START}{TEXT}{RETRY}{STOP}"),
+            format!("{START}{RETRY}{TEXT}"),
+            format!("{START}{RETRY}{foreign}"),
+            format!("{START}{RETRY}{START}{TEXT}{STOP}"),
+            format!(
+                "{START}{RETRY}{new_start}{TEXT}{}",
+                STOP.replace("msg_1", "msg_2")
+            ),
+            format!("{START}{RETRY}{new_start}{new_retry}{START}{TEXT}{STOP}"),
+            format!("{START}{RETRY}{TEXT}{fresh}"),
+        ] {
+            let error = parse_events(output.as_bytes()).unwrap_err();
+            assert!(!format!("{error:?}").contains("private-marker"));
+        }
     }
 
     // 不正または未完了のイベント列の拒否確認
@@ -969,7 +1103,7 @@ mod tests {
             assert!(!format!("{error:?}").contains("private-marker"));
         }
 
-        // 未対応イベントの拒否とエラーへの入力内容の混入防止
+        // 再試行の途中でも未対応イベントを拒否し、入力内容をエラーに含めない
         for kind in [
             "tool_use",
             "error",
@@ -979,7 +1113,7 @@ mod tests {
             "unknown",
         ] {
             let event = json!({"type": kind, "error": {"message": "private-marker"}});
-            let output = format!("{START}{TEXT}{event}\n{STOP}");
+            let output = format!("{START}{RETRY}{event}\n{TEXT}{STOP}");
             let error = parse_events(output.as_bytes()).unwrap_err();
             assert!(!format!("{error:?}").contains("private-marker"));
         }
