@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use review::ReviewArtifact;
+use review::{Language, ReviewArtifact};
 
 // CLIのコマンドとオプション
 #[derive(Parser)]
@@ -40,6 +40,13 @@ enum Command {
             default_value = "HEAD"
         )]
         head: String,
+        #[arg(
+            long,
+            env = env_unless_empty("SENTINEL_LANGUAGE"),
+            value_enum,
+            help = "Language for review text (ja for Japanese, en for English)"
+        )]
+        language: Option<Language>,
         // 入力値のオプション誤認とヘルプでの表示の防止
         #[arg(
             long,
@@ -154,6 +161,7 @@ fn main() -> Result<()> {
         Command::Review {
             base,
             head,
+            language,
             model,
             providers,
             llm_api_url,
@@ -167,6 +175,7 @@ fn main() -> Result<()> {
         } => run_review(
             &base,
             &head,
+            language,
             opencode::Config::new(
                 model,
                 providers.as_deref(),
@@ -195,43 +204,49 @@ fn main() -> Result<()> {
 fn run_review(
     base: &str,
     head: &str,
+    language: Option<Language>,
     config: opencode::Config,
     concurrency: NonZeroUsize,
     timeout: Duration,
     artifact_path: Option<&Path>,
 ) -> Result<()> {
-    // コミット差分と解決済み指摘の取得
     let change = diff::committed_diff(&env::current_dir()?, base, head)?;
-    let resolved = if change.patch.is_empty() {
-        Vec::new()
-    } else {
-        github::resolved_comments(&change.base, &change.head).unwrap_or_else(|_| {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Warning: resolved comment lookup failed; continuing without history."
-            );
-            Vec::new()
-        })
-    };
+    let run = |prompt: &str| opencode::run(prompt, &config, timeout);
 
-    // 独立セッションの結果集約と解決済み指摘の除外
-    let mut review = worker::review_patch(&change.patch, concurrency, |patch| {
-        opencode::run(&review::prompt(patch, &resolved)?, &config, timeout)
+    // 差分のみの独立レビューの集約
+    let review = worker::review_patch(&change.patch, concurrency, run, |patch, _| {
+        run(&review::prompt(patch, language)?)
     })?;
-    if let Err(error) = review.suppress_resolved(&change.patch, &resolved, |prompt| {
-        opencode::run(prompt, &config, timeout)
-    }) {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "Warning: resolved finding comparison skipped: {error}; keeping all findings."
-        );
-    }
+
+    // 全レビュー完了後のみの履歴比較
+    let thread_matches = if review.findings.iter().any(|finding| finding.line.is_some()) {
+        let threads =
+            github::event_review_threads(&change.base, &change.head).unwrap_or_else(|_| {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Warning: review thread lookup failed; continuing without history."
+                );
+                Vec::new()
+            });
+        review
+            .match_existing(&threads, run)
+            .unwrap_or_else(|error| {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Warning: review thread comparison skipped: {error}; keeping all findings."
+                );
+                Vec::new()
+            })
+    } else {
+        Vec::new()
+    };
 
     // 成果物の任意出力とレビュー結果の標準出力
     let artifact = ReviewArtifact {
         base: change.base,
         head: change.head,
         review,
+        thread_matches,
     };
     if let Some(path) = artifact_path {
         write_artifact(path, &artifact)?;
@@ -279,6 +294,18 @@ mod tests {
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
+    // 言語コードの完全一致の検証
+    #[test]
+    fn rejects_unsupported_review_languages() {
+        for language in ["", "JA", "fr"] {
+            let error =
+                Cli::try_parse_from(["sentinel", "review", "--base=HEAD", "--language", language])
+                    .err()
+                    .unwrap();
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+    }
+
     // 成果物の新規作成と上書き拒否の確認
     #[test]
     fn writes_only_new_artifact_files() {
@@ -288,6 +315,7 @@ mod tests {
             base: "a".repeat(40),
             head: "b".repeat(40),
             review: Review::default(),
+            thread_matches: Vec::new(),
         };
         write_artifact(&path, &artifact).unwrap();
         let input = fs::read_to_string(&path).unwrap();

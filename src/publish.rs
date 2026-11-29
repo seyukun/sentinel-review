@@ -3,7 +3,7 @@ use std::{
     env,
     fmt::Write as _,
     fs,
-    io::Read,
+    io::{self, Read, Write as _},
     num::NonZeroU64,
     ops::Range,
     path::Path,
@@ -14,9 +14,12 @@ use serde::{Deserialize, Serialize};
 use subprocess::Exec;
 
 use crate::{
-    github::{API_LIMIT, API_TIMEOUT, get_json, gh_api, valid_repository},
+    github::{
+        API_LIMIT, API_TIMEOUT, ReviewThread, SENTINEL_COMMENT_MARKER, get_json, gh_api,
+        resolve_thread, review_threads, update_comment, valid_repository,
+    },
     process::capture,
-    review::{Finding, ReviewArtifact},
+    review::{Finding, ReviewArtifact, Severity},
 };
 
 // 成果物、API応答、投稿本文の上限
@@ -24,6 +27,10 @@ const ARTIFACT_LIMIT: u64 = 2 * 1024 * 1024;
 const FILES_LIMIT: usize = 16 * 1024 * 1024;
 const BODY_LIMIT: usize = 60 * 1024;
 const INLINE_LIMIT: usize = 50;
+// shortcut: 更新と解決を各50件まで、超過時の分割実行
+const THREAD_MUTATION_LIMIT: usize = 50;
+const STALE_REVIEW: &str =
+    "Skipping Sentinel Review: the pull request is closed or the reviewed commits changed.";
 
 // 成果物と現在のPRを照合したレビュー投稿
 pub(crate) fn run(repository: &str, pr_number: NonZeroU64, review_file: &Path) -> Result<()> {
@@ -36,10 +43,6 @@ pub(crate) fn run(repository: &str, pr_number: NonZeroU64, review_file: &Path) -
     }
 
     let artifact = read_artifact(review_file)?;
-    if artifact.review.findings.is_empty() {
-        println!("No findings to publish.");
-        return Ok(());
-    }
     ensure!(
         env::var_os("GH_TOKEN").is_some_and(|token| !token.is_empty()),
         "GH_TOKEN is required to publish a review"
@@ -49,10 +52,42 @@ pub(crate) fn run(repository: &str, pr_number: NonZeroU64, review_file: &Path) -
     let config = tempfile::tempdir().context("could not isolate the GitHub CLI configuration")?;
     let api = |endpoint: &str| gh_api(endpoint, config.path());
     let endpoint = format!("repos/{repository}/pulls/{pr_number}");
-    if !is_current(api(&endpoint), &artifact)? {
+    let current = || is_current(api(&endpoint), &artifact);
+    if !current()? {
         return Ok(());
     }
-    let files = if artifact.review.findings.iter().any(|f| f.line.is_some()) {
+    let threads = match review_threads(
+        repository,
+        pr_number,
+        &artifact.base,
+        &artifact.head,
+        config.path(),
+    ) {
+        Ok(Some(threads)) => threads,
+        Ok(None) => {
+            println!("{STALE_REVIEW}");
+            return Ok(());
+        }
+        Err(_) if artifact.thread_matches.is_empty() => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Warning: GitHub review thread lookup failed; continuing without thread matching or cleanup."
+            );
+            Vec::new()
+        }
+        Err(_) => {
+            return Err(anyhow!(
+                "Could not verify stored thread matches; retry publishing."
+            ));
+        }
+    };
+
+    // 全マッチと投稿本文の書き込み前検証
+    let MatchPlan {
+        new_findings,
+        updates,
+    } = plan_matches(&artifact, &threads)?;
+    let files = if new_findings.iter().any(|f| f.line.is_some()) {
         get_json(
             api(&format!("{endpoint}/files?per_page=100")).args(["--paginate", "--slurp"]),
             "GitHub pull request files lookup",
@@ -61,29 +96,133 @@ pub(crate) fn run(repository: &str, pr_number: NonZeroU64, review_file: &Path) -
     } else {
         Vec::new()
     };
+    let payload = build_payload(&artifact.head, &new_findings, &files, &threads)?;
 
-    // ペイロード構築後の再照合と単一リクエストでの投稿
-    let payload = build_payload(&artifact, &files)?;
-    if !is_current(api(&endpoint), &artifact)? {
-        return Ok(());
+    for (id, body) in updates {
+        if !current()? {
+            return Ok(());
+        }
+        if update_comment(config.path(), id, &body).is_err() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Warning: GitHub could not update a Sentinel review comment."
+            );
+        }
     }
-    capture(
-        api(&format!("{endpoint}/reviews"))
-            .args([
-                "--method",
-                "POST",
-                "--header",
-                "Content-Type: application/json",
-                "--input",
-                "-",
-            ])
-            .stdin(payload),
-        "GitHub review publication",
-        API_TIMEOUT,
-        API_LIMIT,
-    )?;
-    println!("Published Sentinel Review.");
-    Ok(())
+
+    let publication = if let Some(payload) = payload {
+        if !current()? {
+            return Ok(());
+        }
+        capture(
+            api(&format!("{endpoint}/reviews"))
+                .args([
+                    "--method",
+                    "POST",
+                    "--header",
+                    "Content-Type: application/json",
+                    "--input",
+                    "-",
+                ])
+                .stdin(payload),
+            "GitHub review publication",
+            API_TIMEOUT,
+            API_LIMIT,
+        )
+        .map(|_| println!("Published Sentinel Review."))
+    } else {
+        println!("No findings to publish.");
+        Ok(())
+    };
+
+    for thread in threads
+        .iter()
+        .filter(|thread| thread.resolve_eligible())
+        .take(THREAD_MUTATION_LIMIT)
+    {
+        if !current()? {
+            break;
+        }
+        if resolve_thread(config.path(), &thread.id).is_err() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Warning: GitHub could not resolve an outdated Sentinel review thread."
+            );
+        }
+    }
+    publication
+}
+
+struct MatchPlan<'a> {
+    new_findings: Vec<&'a Finding>,
+    updates: Vec<(&'a str, String)>,
+}
+
+// 現在の位置、先頭コメント、比較時の本文によるマッチ再検証
+fn plan_matches<'a>(
+    artifact: &'a ReviewArtifact,
+    threads: &'a [ReviewThread],
+) -> Result<MatchPlan<'a>> {
+    let live_threads: HashMap<_, _> = threads
+        .iter()
+        .map(|thread| (thread.id.as_str(), thread))
+        .collect();
+    let mut seen_findings = HashSet::new();
+    let mut seen_threads = HashSet::new();
+    let mut seen_comments = HashSet::new();
+    let mut suppressed = HashSet::new();
+    let mut updates = Vec::new();
+    for matched in &artifact.thread_matches {
+        let (finding, line) = artifact
+            .review
+            .findings
+            .get(matched.finding_index)
+            .and_then(|finding| finding.line.map(|line| (finding, line)))
+            .context("Invalid thread match in the review artifact")?;
+        ensure!(
+            !matched.thread_id.trim().is_empty()
+                && !matched.comment_id.trim().is_empty()
+                && !matched.original_body.trim().is_empty()
+                && seen_findings.insert(matched.finding_index)
+                && seen_threads.insert(matched.thread_id.as_str())
+                && seen_comments.insert(matched.comment_id.as_str()),
+            "Invalid or duplicate thread match in the review artifact"
+        );
+
+        let Some(thread) = live_threads
+            .get(matched.thread_id.as_str())
+            .filter(|thread| !thread.is_outdated && thread.overlaps(&finding.file, line))
+        else {
+            continue;
+        };
+        let Some(root) = thread.root().filter(|root| root.id == matched.comment_id) else {
+            continue;
+        };
+        if root.body != matched.original_body {
+            ensure!(
+                matched.update && root.body == finding_body(finding, false),
+                "A matched review comment changed; rerun the review to refresh thread matches before publishing."
+            );
+        } else if matched.update && thread.editable() && updates.len() < THREAD_MUTATION_LIMIT {
+            let body = finding_body(finding, false);
+            if root.body != body {
+                ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
+                updates.push((root.id.as_str(), body));
+            }
+        }
+        suppressed.insert(matched.finding_index);
+    }
+    let new_findings = artifact
+        .review
+        .findings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, finding)| (!suppressed.contains(&index)).then_some(finding))
+        .collect();
+    Ok(MatchPlan {
+        new_findings,
+        updates,
+    })
 }
 
 // 一般ファイルからの上限付き成果物読み込み
@@ -134,9 +273,7 @@ fn is_current(exec: Exec, artifact: &ReviewArtifact) -> Result<bool> {
     let pull: PullRequest = get_json(exec, "GitHub pull request lookup", API_LIMIT)?;
     let matches = pull.matches(artifact);
     if !matches {
-        println!(
-            "Skipping Sentinel Review: the pull request is closed or the reviewed commits changed."
-        );
+        println!("{STALE_REVIEW}");
     }
     Ok(matches)
 }
@@ -278,8 +415,12 @@ struct InlineComment<'a> {
 }
 
 // 行コメントと概要の振り分けおよびJSON化
-fn build_payload(artifact: &ReviewArtifact, files: &[Vec<PullFile>]) -> Result<Vec<u8>> {
-    let findings = &artifact.review.findings;
+fn build_payload(
+    head: &str,
+    findings: &[&Finding],
+    files: &[Vec<PullFile>],
+    threads: &[ReviewThread],
+) -> Result<Option<Vec<u8>>> {
     let referenced: HashSet<_> = findings
         .iter()
         .filter(|finding| finding.line.is_some())
@@ -299,55 +440,130 @@ fn build_payload(artifact: &ReviewArtifact, files: &[Vec<PullFile>]) -> Result<V
     }
 
     let mut submission = Submission {
-        commit_id: &artifact.head,
+        commit_id: head,
         event: "COMMENT",
-        body: "## Sentinel Review\n".to_owned(),
+        body: String::new(),
         comments: Vec::new(),
     };
-    for finding in findings {
-        let body = finding_body(finding);
-        if submission.comments.len() < INLINE_LIMIT
-            && let Some(line) = finding.line
+    let mut summary = 0;
+    for &finding in findings {
+        if let Some(line) = finding.line
             && let Some(Some(ranges)) = right_lines.get(finding.file.as_str())
             && contains_line(ranges, line.get())
         {
-            ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
-            submission.comments.push(InlineComment {
-                path: &finding.file,
-                body,
-                line,
-                side: "RIGHT",
-            });
-        } else {
-            ensure!(
-                submission.body.len() + 1 + body.len() <= BODY_LIMIT,
-                "the review summary exceeds 60 KiB"
-            );
-            submission.body.push('\n');
-            submission.body.push_str(&body);
+            let body = finding_body(finding, false);
+            // 投稿ジョブ再実行時の同一本文の再投稿防止
+            if threads.iter().any(|thread| {
+                thread.overlaps(&finding.file, line)
+                    && thread
+                        .root()
+                        .is_some_and(|root| root.sentinel_owned() && root.body == body)
+            }) {
+                continue;
+            }
+            if submission.comments.len() < INLINE_LIMIT {
+                ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
+                submission.comments.push(InlineComment {
+                    path: &finding.file,
+                    body,
+                    line,
+                    side: "RIGHT",
+                });
+                continue;
+            }
         }
+        let body = finding_body(finding, true);
+        ensure!(
+            submission.body.len() + 1 + body.len() <= BODY_LIMIT,
+            "the review summary exceeds 60 KiB"
+        );
+        submission.body.push('\n');
+        submission.body.push_str(&body);
+        summary += 1;
     }
-    serde_json::to_vec(&submission).map_err(|_| anyhow!("could not encode the review payload"))
+    let inline = submission.comments.len();
+    let total = inline + summary;
+    if total == 0 {
+        return Ok(None);
+    }
+    let overview = format!(
+        "## Sentinel Review\n\nFindings: {total} · {inline} inline · {summary} in summary\n"
+    );
+    ensure!(
+        overview.len() + submission.body.len() <= BODY_LIMIT,
+        "the review summary exceeds 60 KiB"
+    );
+    submission.body.insert_str(0, &overview);
+    serde_json::to_vec(&submission)
+        .map(Some)
+        .map_err(|_| anyhow!("could not encode the review payload"))
 }
 
-// 固定の分類見出しと指摘内容のリテラル表示
-fn finding_body(finding: &Finding) -> String {
-    let mut body = format!("### {:?} / {:?}\n\n", finding.severity, finding.category);
-    literal(&mut body, "Title", &finding.title);
-    literal(&mut body, "File", &finding.file);
-    if let Some(line) = finding.line {
-        writeln!(body, "    Line: {line}").unwrap();
+// 固定のHTMLブロックによる指摘本文と概要専用の位置情報
+fn finding_body(finding: &Finding, include_location: bool) -> String {
+    let category = &finding.category;
+    let (severity, color) = match finding.severity {
+        Severity::Critical => ("Critical", "darkred"),
+        Severity::High => ("High", "red"),
+        Severity::Medium => ("Medium", "orange"),
+        Severity::Low => ("Low", "green"),
+        Severity::Info => ("Info", "blue"),
+    };
+    let mut body = if include_location {
+        String::new()
+    } else {
+        format!("{SENTINEL_COMMENT_MARKER}\n\n")
+    };
+    write!(
+        body,
+        "<p><img alt=\"{category:?} | {severity}\" \
+         src=\"https://img.shields.io/badge/{category:?}-{severity}-{color}\">"
+    )
+    .unwrap();
+    if include_location {
+        body.push_str(" · <code>");
+        body.push_str(&escape_text(&finding.file));
+        if let Some(line) = finding.line {
+            write!(body, ":{line}").unwrap();
+        }
+        body.push_str("</code>");
     }
-    literal(&mut body, "Description", &finding.description);
-    literal(&mut body, "Evidence", &finding.evidence);
-    literal(&mut body, "Suggestion", &finding.suggestion);
+    write!(
+        body,
+        "</p>\n\n\
+         <p><strong>{}</strong></p>\n\
+         <p>{}</p>\n\
+         <p><strong>Suggestion:</strong><br>{}</p>\n",
+        escape_text(&finding.title),
+        escape_text(&finding.description),
+        escape_text(&finding.suggestion),
+    )
+    .unwrap();
     body
 }
 
-// 改行正規化とインデントによるMarkdown解釈の防止
-fn literal(body: &mut String, label: &str, value: &str) {
-    let value = value.replace("\r\n", "\n").replace('\r', "\n");
-    writeln!(body, "    {label}: {}", value.replace('\n', "\n        ")).unwrap();
+// HTMLテキストのエスケープと要素境界によるメンション・参照・数式の無効化
+fn escape_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '@' => escaped.push_str("<span>&#64;</span>"),
+            '#' => escaped.push_str("<span>&#35;</span>"),
+            '/' => escaped.push_str("<span>&#47;</span>"),
+            '$' => escaped.push_str("<span>&#36;</span>"),
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                escaped.push_str("<br>");
+            }
+            '\n' => escaped.push_str("<br>"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -355,7 +571,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::review::{Category, Review, Severity};
+    use crate::review::{Category, Review, ThreadMatch};
 
     // レビュー成果物のテストデータ
     fn artifact(findings: Vec<Finding>) -> ReviewArtifact {
@@ -363,13 +579,19 @@ mod tests {
             base: "a".repeat(40),
             head: "b".repeat(40),
             review: Review { findings },
+            thread_matches: Vec::new(),
         }
+    }
+
+    fn new_payload(artifact: &ReviewArtifact, files: &[Vec<PullFile>]) -> Result<Vec<u8>> {
+        let plan = plan_matches(artifact, &[])?;
+        Ok(build_payload(&artifact.head, &plan.new_findings, files, &[])?.unwrap())
     }
 
     // ファイル名と行番号を指定したテスト用指摘
     fn finding(file: &str, line: Option<u64>) -> Finding {
         Finding {
-            category: Category::Correctness,
+            category: Category::Bug,
             severity: Severity::High,
             file: file.to_owned(),
             line: line.and_then(NonZeroU64::new),
@@ -388,6 +610,194 @@ mod tests {
             patch: patch.map(str::to_owned),
             additions: None,
             deletions: None,
+        }
+    }
+
+    // 行スレッドと保存済みマッチのテストデータ
+    fn thread(body: &str) -> Value {
+        json!({
+            "id": "thread",
+            "path": "file",
+            "isResolved": false,
+            "isOutdated": false,
+            "subjectType": "LINE",
+            "line": 1,
+            "diffSide": "RIGHT",
+            "comments": { "totalCount": 1, "nodes": [{
+                "id": "root",
+                "body": body,
+                "author": {"__typename": "Bot", "login": "github-actions"},
+                "viewerDidAuthor": true,
+                "pullRequestReview": {"body": "## Sentinel Review\n"},
+            }] },
+        })
+    }
+
+    fn matched_artifact(body: &str, update: bool) -> ReviewArtifact {
+        let mut artifact = artifact(vec![finding("file", Some(1))]);
+        artifact.thread_matches.push(ThreadMatch {
+            finding_index: 0,
+            thread_id: "thread".to_owned(),
+            comment_id: "root".to_owned(),
+            original_body: body.to_owned(),
+            update,
+        });
+        artifact
+    }
+
+    // 比較済み指摘の除外と同じ行の別指摘の保持
+    #[test]
+    fn does_not_repost_a_match_or_hide_a_distinct_issue() {
+        let body = format!("{SENTINEL_COMMENT_MARKER}\n\nThe existing report");
+        let mut artifact = matched_artifact(&body, false);
+        let threads = [ReviewThread::deserialize(thread(&body)).unwrap()];
+        let files = [vec![pull_file("file", Some("@@ -1 +1 @@\n-old\n+new"))]];
+        let plan = plan_matches(&artifact, &threads).unwrap();
+        assert!(plan.updates.is_empty());
+        assert!(
+            build_payload(&artifact.head, &plan.new_findings, &files, &threads)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut distinct = finding("file", Some(1));
+        distinct.title = "A different issue".to_owned();
+        artifact.review.findings.push(distinct);
+        let plan = plan_matches(&artifact, &threads).unwrap();
+        let payload = build_payload(&artifact.head, &plan.new_findings, &files, &threads)
+            .unwrap()
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(payload["comments"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            payload["comments"][0]["body"],
+            finding_body(&artifact.review.findings[1], false)
+        );
+    }
+
+    // 現在の編集可否と適用済み更新の確認
+    #[test]
+    fn edits_only_an_eligible_root_and_skips_an_applied_edit() {
+        let old_body = format!("{SENTINEL_COMMENT_MARKER}\n\nThe original report");
+        let artifact = matched_artifact(&old_body, true);
+        let desired = finding_body(&artifact.review.findings[0], false);
+        let original = thread(&old_body);
+        let threads = [ReviewThread::deserialize(&original).unwrap()];
+        let plan = plan_matches(&artifact, &threads).unwrap();
+        assert!(plan.new_findings.is_empty());
+        assert_eq!(plan.updates, [("root", desired.clone())]);
+
+        let mut resolved = original.clone();
+        resolved["isResolved"] = json!(true);
+        let mut replied = original.clone();
+        replied["comments"]["totalCount"] = json!(2);
+        let mut foreign = original;
+        foreign["comments"]["nodes"][0]["author"]["__typename"] = json!("User");
+        foreign["comments"]["nodes"][0]["viewerDidAuthor"] = json!(false);
+        for data in [resolved, replied, foreign, thread(&desired)] {
+            let threads = [ReviewThread::deserialize(&data).unwrap()];
+            let plan = plan_matches(&artifact, &threads).unwrap();
+            assert!(plan.new_findings.is_empty());
+            assert!(plan.updates.is_empty());
+        }
+        let already_current = matched_artifact(&desired, true);
+        let threads = [ReviewThread::deserialize(thread(&desired)).unwrap()];
+        assert!(
+            plan_matches(&already_current, &threads)
+                .unwrap()
+                .updates
+                .is_empty()
+        );
+    }
+
+    // 比較後の本文変更と古い位置の区別
+    #[test]
+    fn revalidates_the_live_location_root_and_body_before_writes() {
+        let artifact = matched_artifact("The original report", true);
+        let live = thread("private-marker");
+        let threads = [ReviewThread::deserialize(&live).unwrap()];
+        let error = plan_matches(&artifact, &threads).err().unwrap().to_string();
+        assert!(error.contains("rerun the review"));
+        assert!(!error.contains("private-marker"));
+
+        let mut new_root = live.clone();
+        new_root["comments"]["nodes"][0]["id"] = json!("other-root");
+        let mut stale = vec![new_root];
+        for (key, value) in [
+            ("id", json!("other-thread")),
+            ("isOutdated", json!(true)),
+            ("line", json!(2)),
+            ("diffSide", json!("LEFT")),
+            ("path", json!("other-file")),
+        ] {
+            let mut data = live.clone();
+            data[key] = value;
+            stale.push(data);
+        }
+        for data in stale {
+            let threads = [ReviewThread::deserialize(data).unwrap()];
+            let plan = plan_matches(&artifact, &threads).unwrap();
+            assert_eq!(plan.new_findings.len(), 1);
+            assert!(plan.updates.is_empty());
+        }
+    }
+
+    // 行番号の欠落、不正インデックス、重複マッチの拒否
+    #[test]
+    fn rejects_invalid_artifact_matches_even_when_threads_are_absent() {
+        let mut artifact = artifact(vec![
+            finding("file", Some(1)),
+            finding("file", Some(2)),
+            finding("file", None),
+        ]);
+        let entry = |finding_index, thread_id: &str, comment_id: &str| ThreadMatch {
+            finding_index,
+            thread_id: thread_id.to_owned(),
+            comment_id: comment_id.to_owned(),
+            original_body: "Original report".to_owned(),
+            update: false,
+        };
+        for matches in [
+            vec![entry(2, "thread", "root")],
+            vec![entry(3, "thread", "root")],
+            vec![entry(0, "thread", "root"), entry(0, "other", "other-root")],
+            vec![entry(0, "thread", "root"), entry(1, "thread", "other-root")],
+            vec![entry(0, "thread", "root"), entry(1, "other", "root")],
+        ] {
+            artifact.thread_matches = matches;
+            assert!(plan_matches(&artifact, &[]).is_err());
+        }
+    }
+
+    // 再実行時の所有者と投稿可能な行の確認
+    #[test]
+    fn avoids_reposting_an_identical_owned_inline_comment() {
+        let artifact = artifact(vec![finding("file", Some(1))]);
+        let plan = plan_matches(&artifact, &[]).unwrap();
+        let body = finding_body(plan.new_findings[0], false);
+        let inline = [vec![pull_file("file", Some("@@ -1 +1 @@\n-old\n+new"))]];
+        let owned = thread(&body);
+        let mut resolved = owned.clone();
+        resolved["isResolved"] = json!(true);
+        let mut replied = owned.clone();
+        replied["comments"]["totalCount"] = json!(2);
+        let mut foreign = owned.clone();
+        foreign["comments"]["nodes"][0]["author"]["__typename"] = json!("User");
+        foreign["comments"]["nodes"][0]["viewerDidAuthor"] = json!(false);
+        let mut other_line = owned.clone();
+        other_line["line"] = json!(2);
+        for (data, files, posts) in [
+            (owned.clone(), inline.as_slice(), false),
+            (resolved, inline.as_slice(), false),
+            (replied, inline.as_slice(), false),
+            (foreign, inline.as_slice(), true),
+            (other_line, inline.as_slice(), true),
+            (owned, &[][..], true),
+        ] {
+            let threads = [ReviewThread::deserialize(data).unwrap()];
+            let payload =
+                build_payload(&artifact.head, &plan.new_findings, files, &threads).unwrap();
+            assert_eq!(payload.is_some(), posts);
         }
     }
 
@@ -483,69 +893,117 @@ mod tests {
             ],
         ];
         let payload: Value =
-            serde_json::from_slice(&build_payload(&artifact, &files).unwrap()).unwrap();
+            serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
         assert_eq!(payload["comments"].as_array().unwrap().len(), 1);
         assert_eq!(payload["comments"][0]["path"], "src/demo.rs");
         assert_eq!(payload["comments"][0]["line"], 12);
         assert_eq!(payload["comments"][0]["side"], "RIGHT");
+        assert_eq!(
+            payload["comments"][0]["body"],
+            concat!(
+                "<!-- sentinel-review:v1 -->\n\n",
+                "<p><img alt=\"Bug | High\" ",
+                "src=\"https://img.shields.io/badge/Bug-High-red\"></p>\n\n",
+                "<p><strong>Issue title</strong></p>\n",
+                "<p>Observed behavior</p>\n",
+                "<p><strong>Suggestion:</strong><br>Suggested change</p>\n",
+            ),
+        );
         let summary = payload["body"].as_str().unwrap();
-        assert_eq!(summary.matches("### High / Correctness").count(), 8);
-        for path in [
+        assert!(
+            summary.starts_with("## Sentinel Review\n\nFindings: 9 · 1 inline · 8 in summary\n\n")
+        );
+        assert_eq!(
+            summary
+                .matches("<p><strong>Issue title</strong></p>")
+                .count(),
+            8
+        );
+        for location in [
+            "src/demo.rs:160",
             "src/demo.rs",
-            "Src/demo.rs",
-            "missing.rs",
-            "binary.dat",
-            "truncated.rs",
-            "removed.rs",
-            "duplicated.rs",
+            "Src/demo.rs:12",
+            "missing.rs:12",
+            "binary.dat:12",
+            "truncated.rs:12",
+            "removed.rs:12",
+            "duplicated.rs:12",
         ] {
-            assert!(summary.contains(&format!("    File: {path}\n")));
+            assert!(summary.contains(&format!(" · <code>{}</code></p>", escape_text(location))));
         }
-        assert!(summary.contains("    Line: 160\n"));
     }
 
-    // 改行、メンション、画像、コマンド文字列のリテラル化
+    // 改行、メンション、参照、画像、HTML、数式のリテラル化
     #[test]
     fn payloads_pin_the_commit_and_keep_model_text_literal() {
-        let path = "a\r\nb\"\\.rs";
+        let path = "src/a\r\nb\"\\&<@owner>.rs";
         let mut finding = finding(path, Some(1));
+        finding.category = Category::Other;
+        finding.severity = Severity::Low;
         finding.title = "```\r# fake heading\r\n@someone".to_owned();
-        finding.description = "![image](https://example.test/pixel)\n<script>".to_owned();
-        finding.evidence = "</pre>\n\n::error::not a command".to_owned();
-        finding.suggestion = "$(echo hi)".to_owned();
+        finding.description =
+            "![image](https://github.com/owner/repo/pull/1)\n<script>\n</details>\n\n::error::not a command"
+                .to_owned();
+        finding.suggestion = "$(echo hi)\n#42 '$x$'".to_owned();
         let artifact = artifact(vec![finding]);
         let files = [vec![pull_file(path, Some("@@ -1 +1 @@\n-before\n+after"))]];
         let payload: Value =
-            serde_json::from_slice(&build_payload(&artifact, &files).unwrap()).unwrap();
-        let literal = concat!(
-            "### High / Correctness\n\n",
-            "    Title: ```\n",
-            "        # fake heading\n",
-            "        @someone\n",
-            "    File: a\n",
-            "        b\"\\.rs\n",
-            "    Line: 1\n",
-            "    Description: ![image](https://example.test/pixel)\n",
-            "        <script>\n",
-            "    Evidence: </pre>\n",
-            "        \n",
-            "        ::error::not a command\n",
-            "    Suggestion: $(echo hi)\n",
+            serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
+        let title = "```<br><span>&#35;</span> fake heading<br><span>&#64;</span>someone";
+        let badge = concat!(
+            "<img alt=\"Other | Low\" ",
+            "src=\"https://img.shields.io/badge/Other-Low-green\">",
+        );
+        let text = concat!(
+            "<p>![image](https:<span>&#47;</span><span>&#47;</span>github.com<span>&#47;</span>",
+            "owner<span>&#47;</span>repo<span>&#47;</span>pull<span>&#47;</span>1)<br>&lt;script&gt;",
+            "<br>&lt;<span>&#47;</span>details&gt;<br><br>::error::not a command</p>\n",
+            "<p><strong>Suggestion:</strong><br><span>&#36;</span>(echo hi)<br>",
+            "<span>&#35;</span>42 '<span>&#36;</span>x<span>&#36;</span>'</p>\n",
         );
         assert_eq!(
             payload,
             json!({
                 "commit_id": artifact.head,
                 "event": "COMMENT",
-                "body": "## Sentinel Review\n",
-                "comments": [{"path": path, "line": 1, "side": "RIGHT", "body": literal}]
+                "body": "## Sentinel Review\n\nFindings: 1 · 1 inline · 0 in summary\n",
+                "comments": [{
+                    "path": path, "line": 1, "side": "RIGHT",
+                    "body": format!("{SENTINEL_COMMENT_MARKER}\n\n<p>{badge}</p>\n\n<p><strong>{title}</strong></p>\n{text}")
+                }]
             })
         );
 
-        let payload: Value =
-            serde_json::from_slice(&build_payload(&artifact, &[]).unwrap()).unwrap();
+        let payload: Value = serde_json::from_slice(&new_payload(&artifact, &[]).unwrap()).unwrap();
         assert_eq!(payload["comments"], json!([]));
-        assert_eq!(payload["body"], format!("## Sentinel Review\n\n{literal}"));
+        assert_eq!(
+            payload["body"],
+            format!(
+                "## Sentinel Review\n\nFindings: 1 · 0 inline · 1 in summary\n\n\
+                 <p>{badge} · <code>src<span>&#47;</span>a<br>b\"\\&amp;&lt;\
+                 <span>&#64;</span>owner&gt;.rs:1</code></p>\n\n<p><strong>{title}</strong></p>\n{text}"
+            ),
+        );
+    }
+
+    // 重要度ごとの表示名と配色
+    #[test]
+    fn renders_color_coded_severity_badges() {
+        let mut finding = finding("file", None);
+        finding.category = Category::Maintainability;
+        for (severity, label, color) in [
+            (Severity::Critical, "Critical", "darkred"),
+            (Severity::High, "High", "red"),
+            (Severity::Medium, "Medium", "orange"),
+            (Severity::Low, "Low", "green"),
+            (Severity::Info, "Info", "blue"),
+        ] {
+            finding.severity = severity;
+            assert!(finding_body(&finding, false).starts_with(&format!(
+                "{SENTINEL_COMMENT_MARKER}\n\n<p><img alt=\"Maintainability | {label}\" \
+                 src=\"https://img.shields.io/badge/Maintainability-{label}-{color}\">"
+            )));
+        }
     }
 
     // 行コメント件数とUTF-8バイト数の上限確認
@@ -562,23 +1020,36 @@ mod tests {
                 })
                 .collect(),
         );
+        artifact.review.findings[0].evidence = "x".repeat(BODY_LIMIT);
         let payload: Value =
-            serde_json::from_slice(&build_payload(&artifact, &files).unwrap()).unwrap();
+            serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
         assert_eq!(payload["comments"].as_array().unwrap().len(), INLINE_LIMIT);
-        assert!(
-            payload["body"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("Finding {INLINE_LIMIT}\n"))
+        let summary = payload["body"].as_str().unwrap();
+        assert!(summary.contains(&format!(
+            "Findings: {} · {INLINE_LIMIT} inline · 1 in summary",
+            INLINE_LIMIT + 1
+        )));
+        assert!(summary.contains(&format!("<p><strong>Finding {INLINE_LIMIT}</strong></p>")));
+
+        artifact.review.findings[INLINE_LIMIT]
+            .description
+            .push_str(&"x".repeat(BODY_LIMIT - summary.len()));
+        let payload: Value =
+            serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
+        assert_eq!(payload["body"].as_str().unwrap().len(), BODY_LIMIT);
+        artifact.review.findings[INLINE_LIMIT].description.push('x');
+        assert_eq!(
+            new_payload(&artifact, &files).unwrap_err().to_string(),
+            "the review summary exceeds 60 KiB"
         );
 
         artifact.review.findings[0].description = "界".repeat(BODY_LIMIT / 3);
         assert_eq!(
-            build_payload(&artifact, &files).unwrap_err().to_string(),
+            new_payload(&artifact, &files).unwrap_err().to_string(),
             "a review comment exceeds 60 KiB"
         );
         assert_eq!(
-            build_payload(&artifact, &[]).unwrap_err().to_string(),
+            new_payload(&artifact, &[]).unwrap_err().to_string(),
             "the review summary exceeds 60 KiB"
         );
     }

@@ -1,0 +1,23 @@
+name: Sentinel self-review
+
+on: pull_request
+
+jobs:
+  review:
+    if: >-
+      github.server_url == 'https://github.com' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.LLM_API_URL != '' &&
+      vars.LLM_MODEL_ID != ''
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/review.yml
+    with:
+      language: ja
+      LLM_API_URL: ${{ vars.LLM_API_URL }}
+      LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
+      LLM_API_TYPE: ${{ vars.LLM_API_TYPE }}
+      LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT }}
+    secrets:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}

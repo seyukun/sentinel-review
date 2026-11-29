@@ -4,7 +4,7 @@
 
 **AI writes. Sentinel guards.**
 
-Sentinel Review aims to catch the design and maintenance problems that are easy to miss in a locally correct change: blurred responsibilities, duplicate implementations, and unnecessary complexity. Its goal is to review each feature in an isolated session, then check how the features fit together. Phase 1 starts with the local engine below.
+Sentinel Review catches design and maintenance problems that are easy to miss in a locally correct change: blurred responsibilities, duplicate implementations, and unnecessary complexity. It can group changed folders by role and review each group in an isolated session.
 
 ## GitHub Actions
 
@@ -16,6 +16,7 @@ steps:
     with:
       base: ${{ github.event.pull_request.base.sha }}
       head: ${{ github.event.pull_request.head.sha }}
+      language: en
       LLM_API_TYPE: ${{ vars.LLM_API_TYPE }}
       LLM_API_URL: ${{ vars.LLM_API_URL }}
       LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
@@ -35,6 +36,9 @@ Save this workflow as `.github/workflows/sentinel-review.yml`. It is intended fo
 ```yaml
 name: Sentinel Review
 on: pull_request
+concurrency:
+  group: sentinel-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 jobs:
   review:
     if: >-
@@ -58,6 +62,7 @@ jobs:
         with:
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
+          language: en
           LLM_API_TYPE: ${{ vars.LLM_API_TYPE }}
           LLM_API_URL: ${{ vars.LLM_API_URL }}
           LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
@@ -77,6 +82,7 @@ jobs:
     if: needs.review.outputs.artifact-id != ''
     runs-on: ubuntu-24.04
     permissions:
+      contents: write
       pull-requests: write
     steps:
       - id: result
@@ -93,17 +99,25 @@ jobs:
 
 The publisher checks that the PR is open and that its base and head commits still match the review. Up to 50 findings on head-side lines in the PR diff become inline comments in **Files changed**. Remaining findings go in the review body. Empty or out-of-date results do not create a review.
 
-Sentinel uses the first comment from resolved inline threads on the same PR as review context, even when the thread was resolved without a code change. When findings and resolved comments refer to the same file, one additional model call compares the code, cause, and conditions. A wording or line-number change does not make a finding new. Sentinel keeps new or uncertain findings, including issues materially changed by the current diff. If the comparison fails, Sentinel warns and keeps the findings.
+Each finding starts with a color badge for its category and severity, such as `Other | Low`. Categories are Bug, Security, Performance, Design, Maintainability, Readability, Test, Style, and Other. A short, bold sentence names the problem. A second paragraph explains the cause and impact with evidence from the patch. **Suggestion:** sits on its own line above a proposed code change. The review overview shows how many findings are inline and how many are in the summary. Only findings in the summary repeat the file and line, since GitHub shows the location for inline comments.
 
-The review job needs `pull-requests: read`. If history retrieval fails, Sentinel warns and continues. History is limited to 4 KiB per comment and 16 KiB in total, including paths. If candidate findings exceed 64 KiB as JSON, Sentinel skips the comparison and keeps them.
+Sentinel passes the original [i-have-adhd `SKILL.md`](vendor/i-have-adhd/SKILL.md) to the model as a writing reference for `title` and `description`. The bundled copy is from [upstream commit `723af7d`](https://github.com/ayghri/i-have-adhd/blob/723af7d9afaf43eb871dbcce6129e2bf80de90d5/skills/i-have-adhd/SKILL.md) and works without a separate installation on the runner.
+
+[Ponytail Review](vendor/ponytail/skills/ponytail-review/SKILL.md) guides which findings to report from the diff, and [Ponytail](vendor/ponytail/skills/ponytail/SKILL.md) guides the smallest safe fix. Sentinel bundles both originals from [Ponytail v5.1.0 (`9cc65d0`)](https://github.com/DietrichGebert/ponytail/tree/9cc65d03aa2da1db7121b912d03596409ee340b8). The output follows Sentinel's JSON format and the selected `language`.
+
+Sentinel first reviews the diff without existing comments. It then makes one additional model call if a finding's line falls within a non-outdated inline thread's range on the same file and on the head side of the diff. Only the same issue counts as a match. A reworded repeat is skipped. If the new finding adds a useful correction, the publisher can edit an open Sentinel comment with no replies. A matching resolved thread still suppresses a repeat. Different or uncertain findings are kept. If comparison fails or exceeds its input limits, Sentinel warns and keeps the findings.
+
+The review job needs `pull-requests: read` for comparison. The publisher rechecks the PR and live threads before acting. It resolves outdated Sentinel inline threads, even when there are no new findings. Resolved discussions remain visible. GitHub requires `contents: write` to resolve threads, in addition to `pull-requests: write` for posting and editing. Each run can edit up to 50 comments and resolve up to 50 threads.
 
 ### Reusable workflow
 
 To let Sentinel define both jobs, call the [reusable workflow](.github/workflows/review.yml) from your `pull_request` workflow with `jobs.<id>.uses: seyukun/sentinel-review/.github/workflows/review.yml@<ref>`. Replace `<ref>` with a trusted, published commit SHA or tag that contains the workflow.
 
-Grant the calling job `contents: read` and `pull-requests: write`. Set `LLM_API_URL` and `LLM_MODEL_ID` in `with`. If authentication is required, pass the repository secret as `secrets.LLM_API_KEY` on the calling job. For native OpenCode settings, use `with.model`, `with.providers`, and `secrets.api-key` as applicable. The reusable workflow also runs only for same-repository PRs on GitHub.com and grants write access only to the publish job.
+Grant the calling job `contents: write` and `pull-requests: write`. Set `LLM_API_URL` and `LLM_MODEL_ID` in `with`. If authentication is required, pass the repository secret as `secrets.LLM_API_KEY` on the calling job. For native OpenCode settings, use `with.model`, `with.providers`, and `secrets.api-key` as applicable. The reusable workflow runs only for same-repository PRs on GitHub.com and grants write access only to the publish job.
 
 `with.LLM_API_TYPE` and `with.LLM_REASONING_EFFORT` are optional strings. `with.LLM_AGENT_CONCURRENT` is an optional number (positive integer, default `1`); for example, specify `LLM_AGENT_CONCURRENT: 2` without quotes. `with.timeout-seconds` is optional (number, default `120`).
+
+Use `with.language` to choose the language of the generated review text: `en` for English or `ja` for Japanese. Leave it unset to let the model choose.
 
 ### Review action inputs
 
@@ -113,6 +127,7 @@ In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates t
 | --- | --- | --- |
 | `base` | Base Git ref or commit SHA | Required |
 | `head` | Head Git ref or commit SHA | `HEAD` |
+| `language` | Language of generated review text: `en` (English) or `ja` (Japanese) | Model choice |
 | `LLM_API_TYPE` | `completions` (OpenAI Chat Completions), `responses` (OpenAI Responses), or `anthropic` (Anthropic Messages API) | `completions` in API mode |
 | `LLM_API_URL` | HTTP(S) base URL (for example, `https://llm.example.com/v1`) or a full endpoint URL ending in `/chat/completions` for `completions`, `/responses` for `responses`, or `/messages` for `anthropic`. No query, fragment, or user info. | Unset |
 | `LLM_MODEL_ID` | Model ID sent to the API (for example, `team/reviewer`) | Unset |
@@ -126,11 +141,11 @@ In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates t
 | `format` | Output format | `json` (only supported value) |
 | `working-directory` | Path to the repository to review, relative to the workflow workspace | `.` |
 
-With `LLM_AGENT_CONCURRENT=1`, Sentinel reviews the entire diff in one session. With `2` or more, it splits the diff by top-level directory and puts root-level files in one group. Each group gets an independent session, with at most the configured number running at once. If the diff cannot be split, Sentinel uses one session.
+When the diff touches multiple folders, Sentinel asks the model once to group them by responsibility, using changed file paths and short samples from the diff. It can separate nested folders such as `src/ui` and `src/api`. Files at the repository root start as one group. A change to just one folder skips the grouping call.
 
-Each session gets its own group's diff and the shared resolved-comment history. Use `1` to review changes across directories together. Sentinel combines the results into a single review. If any session fails, the entire review fails.
+Each group runs in its own OpenCode process with only its diff. `LLM_AGENT_CONCURRENT` controls how many sessions run at once: the default `1` reviews the groups in sequence, and `2` runs up to two at a time. Sentinel checks that the plan covers every changed folder exactly once. If planning fails, it reviews each changed folder separately. If the diff cannot be split safely or a review session fails, Sentinel reports an error.
 
-The review action exposes `review-file` for artifact upload and `review-json` for workflows that use the result directly.
+The review action exposes `review-file` for the findings and their proposed matches, and `review-json` for the fresh findings before publication. The publish job uses the current threads to decide what to post, edit, or resolve.
 
 ### Publish action inputs
 
@@ -140,7 +155,7 @@ Call `seyukun/sentinel-review/publish@<ref>` in a separate job to publish a revi
 | --- | --- | --- |
 | `pr-number` | GitHub pull request number | Required |
 | `review-file` | Absolute path to the downloaded review artifact JSON | Required |
-| `github-token` | GitHub token with `pull-requests: write` | Required |
+| `github-token` | GitHub token with `pull-requests: write` for publishing and `contents: write` for resolving outdated threads | Required |
 | `repository` | GitHub repository as `owner/repo` | Current workflow repository |
 
 ## Local CLI
@@ -156,8 +171,10 @@ Set the same `LLM_API_URL` and `LLM_MODEL_ID` environment variables. `LLM_API_TY
 ```sh
 export LLM_API_URL=https://llm.example.com/v1
 export LLM_MODEL_ID=team/reviewer
-sentinel review --base main
+sentinel review --base main --language en
 ```
+
+Use `--language en` or `--language ja`, or set `SENTINEL_LANGUAGE`. This sets the language of the generated title, description, evidence, and suggestion. JSON keys, category and severity labels, and file paths keep their existing format.
 
 For native OpenCode settings, use `--model`, optional `--providers`, and `SENTINEL_PROVIDER_API_KEY` if needed. Leave the API-mode variables unset; `LLM_AGENT_CONCURRENT` can still be set.
 
@@ -166,16 +183,16 @@ Sentinel reviews committed changes from the merge base to the head. JSON goes to
 ### Implementation
 
 1. Resolve both refs to commits and collect a bounded Git patch. Return an empty review without starting OpenCode when there is no diff.
-2. Send the review instructions and patch on stdin to `opencode run --standalone` for the whole diff or each group. Each session uses a temporary workspace with project discovery and agent tools disabled.
+2. Group changed folders by role before starting the reviews. Send the review instructions and the assigned patch on stdin to `opencode run --standalone`. Each session uses a temporary workspace with project discovery and agent tools disabled.
 3. Validate and combine the results in Rust. Report execution or validation failures on stderr with a nonzero exit code.
 
 The [OpenCode SDK](https://opencode.ai/docs/build/sdk/) and [HTTP client](https://opencode.ai/docs/build/client/) are TypeScript packages (`@opencode/sdk` and `@opencode/client`). Rust uses the [official CLI](https://opencode.ai/docs/cli/commands/#run) instead of hosting a server and managing its session API. Its JSONL stream describes run events, not the findings schema: Sentinel checks the outcome, extracts the assistant text, and validates it separately. The OpenCode version is pinned to that event contract.
 
-The local review validates the shape of each finding. The publish action checks its location against GitHub's PR diff. Feature detection, per-feature sessions, cross-feature review, repository-aware context, automatic thread resolution, and merge gates are later milestones.
+The local review validates each finding's shape and checks that its file belongs to the assigned group. The publish action checks its location against GitHub's PR diff. Cross-group review, repository-wide context, and merge gates are later milestones.
 
 ### Trust boundary
 
-Use trusted workflow inputs and a trusted Sentinel checkout. The review sends the Git patch, including deleted lines, and available PR review context to the configured model. Only use a provider authorized to receive that data. Keep credentials out of URLs and `providers`; pass the key separately with `LLM_API_KEY` (or `api-key` / `SENTINEL_PROVIDER_API_KEY` for native settings).
+Use trusted workflow inputs and a trusted Sentinel checkout. The review sends the Git patch, including deleted lines, to the configured model. The comparison sends fresh findings and the first comments of matching line-range candidates. Only use a provider authorized to receive that data. Keep credentials out of URLs and `providers`; pass the key separately with `LLM_API_KEY` (or `api-key` / `SENTINEL_PROVIDER_API_KEY` for native settings).
 
 The review engine uses only the selected provider's definition from `providers` (up to 64 KiB), and generates the review agent and permission rules itself. `{env:...}` and `{file:...}` substitutions are not supported. OpenCode reads no personal OpenCode sessions or credentials and receives no GitHub token.
 

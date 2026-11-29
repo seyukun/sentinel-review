@@ -4,7 +4,7 @@
 
 **AI writes. Sentinel guards.**
 
-Sentinel Review は、局所的には正しく動く変更でも見落としやすい設計・保守上の問題を検出するツールです。責務の混同、重複実装、不必要な複雑さに着目します。機能ごとに独立したセッションでレビューし、その後に機能をまたぐ設計上の問題を確認することが目標です。Phase 1 では、その土台となるローカルエンジンを実装します。
+Sentinel Review は、局所的には正しく動く変更でも見落としやすい設計・保守上の問題を検出するツールです。責務の混同、重複実装、不必要な複雑さに着目します。変更されたフォルダを役割でまとめ、グループごとに独立したセッションでレビューできます。
 
 ## GitHub Actions
 
@@ -16,6 +16,7 @@ steps:
     with:
       base: ${{ github.event.pull_request.base.sha }}
       head: ${{ github.event.pull_request.head.sha }}
+      language: ja
       LLM_API_TYPE: ${{ vars.LLM_API_TYPE }}
       LLM_API_URL: ${{ vars.LLM_API_URL }}
       LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
@@ -35,6 +36,9 @@ Action のコードと `v1` タグはまだ公開されていません。ここ�
 ```yaml
 name: Sentinel Review
 on: pull_request
+concurrency:
+  group: sentinel-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 jobs:
   review:
     if: >-
@@ -58,6 +62,7 @@ jobs:
         with:
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
+          language: ja
           LLM_API_TYPE: ${{ vars.LLM_API_TYPE }}
           LLM_API_URL: ${{ vars.LLM_API_URL }}
           LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
@@ -77,6 +82,7 @@ jobs:
     if: needs.review.outputs.artifact-id != ''
     runs-on: ubuntu-24.04
     permissions:
+      contents: write
       pull-requests: write
     steps:
       - id: result
@@ -93,17 +99,25 @@ jobs:
 
 投稿前に PR が開いており、base と head のコミットがレビュー時点と一致することを確認します。PR 差分の変更後側に位置を確認できた指摘は、最大 50 件まで **Files changed** のインラインコメントにします。残りの指摘はレビュー本文に載せます。指摘がない場合や、PR がレビュー時点から更新された場合は投稿しません。
 
-同じ PR の解決済みインラインスレッドから、最初のコメントをレビューの文脈としてモデルに渡します。コードを変更せずに Resolve した指摘も対象です。指摘と履歴が同じファイルを参照している場合だけ、モデルをもう 1 回呼び出し、対象コード・原因・発生条件を一括照合します。文言や行番号だけが異なる指摘は除外し、今回の差分で問題が実質的に変わった場合や判断がつかない場合は残します。照合に失敗した場合は警告を出し、指摘を残します。
+指摘の先頭に `Other | Low` のような分類と重大度の色付きバッジを表示します。分類は Bug、Security、Performance、Design、Maintainability、Readability、Test、Style、Other の 9 種類です。最初の段落は問題を伝える短い太字の一文で、次の段落は原因と影響を差分の根拠とともに説明します。**Suggestion:** は独立した行に置き、その下に具体的なコードの修正案を示します。レビューの冒頭にはインラインと本文それぞれの指摘件数を表示します。ファイル名と行番号は、GitHub が表示するインラインコメントでは繰り返さず、本文に載せる指摘に添えます。
 
-履歴の取得にはレビュージョブの `pull-requests: read` が必要です。取得に失敗した場合は警告を出し、履歴なしで続けます。履歴の上限はパスを含めて 1 件 4 KiB、合計 16 KiB です。照合候補の JSON が 64 KiB を超えた場合は、照合を省略して指摘を残します。
+`title` と `description` の書き方は、同梱した [i-have-adhd の `SKILL.md` 原文](../vendor/i-have-adhd/SKILL.md)をモデルに渡して参照させます。[配布元のコミット `723af7d`](https://github.com/ayghri/i-have-adhd/blob/723af7d9afaf43eb871dbcce6129e2bf80de90d5/skills/i-have-adhd/SKILL.md)の本文を使用するため、ランナーにスキルを別途インストールする必要はありません。
+
+[Ponytail Review](../vendor/ponytail/skills/ponytail-review/SKILL.md) は差分から何を指摘するかの判断に、[Ponytail](../vendor/ponytail/skills/ponytail/SKILL.md) は安全に直せる最小限の修正案に使います。両方とも [Ponytail v5.1.0（`9cc65d0`）](https://github.com/DietrichGebert/ponytail/tree/9cc65d03aa2da1db7121b912d03596409ee340b8) の原文を同梱しています。出力は Sentinel の JSON 形式と `language` の指定に従います。
+
+最初のレビューは差分だけで行います。その後、指摘の行が、同じファイルの変更後側にある非 Outdated スレッドの行範囲に含まれる場合だけ、モデルをもう 1 回呼び出して照合します。文言が違っても同じ問題なら再投稿しません。新しい指摘が役立つ訂正や情報を加えるときは、未解決で返信のない Sentinel 自身のコメントを更新できます。解決済みスレッドと一致する指摘も再投稿せず、別の問題や判断がつかない指摘は残します。照合に失敗した場合や上限を超えた場合は警告を出し、指摘を残します。
+
+照合にはレビュージョブの `pull-requests: read` が必要です。投稿ジョブでは現在の PR とスレッドを再確認します。新しい指摘がない場合も、Outdated になった Sentinel 自身のインラインスレッドは Resolve します。解決済みにした会話は残ります。GitHub では、投稿・編集用の `pull-requests: write` に加え、Resolve に `contents: write` が必要です。1 回の実行で編集と Resolve をそれぞれ最大 50 件行います。
 
 ### 再利用ワークフロー
 
 2 つのジョブを Sentinel 側に任せる場合は、`pull_request` ワークフローから `jobs.<id>.uses: seyukun/sentinel-review/.github/workflows/review.yml@<ref>` で[再利用ワークフロー](../.github/workflows/review.yml) を呼び出せます。`<ref>` には、このワークフローを含む信頼済みの公開コミット SHA またはタグを指定します。
 
-呼び出し側のジョブには `contents: read` と `pull-requests: write` を付与します。`with` に `LLM_API_URL` と `LLM_MODEL_ID` を指定し、認証が必要な場合は呼び出し側のジョブの `secrets.LLM_API_KEY` でキーを渡します。OpenCode ネイティブ設定を使う場合は、`with.model`、`with.providers`、`secrets.api-key` を必要に応じて指定します。再利用ワークフローも GitHub.com の同一リポジトリ内の PR のみを対象とし、書き込み権限は投稿ジョブだけに割り当てます。
+呼び出し側のジョブには `contents: write` と `pull-requests: write` を付与します。`with` に `LLM_API_URL` と `LLM_MODEL_ID` を指定し、認証が必要な場合は呼び出し側のジョブの `secrets.LLM_API_KEY` でキーを渡します。OpenCode ネイティブ設定を使う場合は、`with.model`、`with.providers`、`secrets.api-key` を必要に応じて指定します。再利用ワークフローは GitHub.com の同一リポジトリ内の PR のみを対象とし、書き込み権限は投稿ジョブだけに割り当てます。
 
 `with.LLM_API_TYPE` と `with.LLM_REASONING_EFFORT` は任意の文字列入力です。`with.LLM_AGENT_CONCURRENT` は任意の数値入力です（正の整数、既定値 `1`）。指定する場合は、引用符を付けずに `LLM_AGENT_CONCURRENT: 2` のように記述します。`with.timeout-seconds` は任意です（数値、既定値 `120`）。
+
+レビュー本文の言語は `with.language` で指定できます。日本語は `ja`、英語は `en` です。省略時はモデルが言語を選びます。
 
 ### レビュー Action の入力
 
@@ -113,6 +127,7 @@ API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定し�
 | --- | --- | --- |
 | `base` | ベースの Git ref またはコミット SHA | 必須 |
 | `head` | レビュー対象の Git ref またはコミット SHA | `HEAD` |
+| `language` | レビュー本文の言語。`ja` は日本語、`en` は英語 | モデルが選択 |
 | `LLM_API_TYPE` | `completions`（OpenAI Chat Completions）、`responses`（OpenAI Responses）、`anthropic`（Anthropic Messages API） | API モードで `completions` |
 | `LLM_API_URL` | HTTP(S) のベース URL（例: `https://llm.example.com/v1`）またはエンドポイントの完全な URL。末尾は `completions` が `/chat/completions`、`responses` が `/responses`、`anthropic` が `/messages`。クエリ、フラグメント、ユーザー情報は指定不可 | 未設定 |
 | `LLM_MODEL_ID` | API に渡すモデル ID（例: `team/reviewer`） | 未設定 |
@@ -126,11 +141,11 @@ API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定し�
 | `format` | 出力形式 | `json` のみ |
 | `working-directory` | ワークフローの作業領域から見たレビュー対象リポジトリのパス | `.` |
 
-`LLM_AGENT_CONCURRENT=1` では、差分全体を 1 つのセッションでレビューします。`2` 以上では、ルート直下のファイルを 1 グループ、それ以外を最上位ディレクトリごとに 1 グループとして差分を分けます。指定数を上限として、グループごとに独立したセッションで並行レビューします。差分を分割できない場合は 1 つのセッションでレビューします。
+複数のフォルダに変更がある場合、変更ファイルのパスと差分の短い抜粋をモデルに 1 回渡して、責務が同じフォルダをまとめます。`src/ui` と `src/api` のように、同じ親フォルダの下も分けられます。ルート直下のファイルは、分類前に 1 つにまとめます。変更が 1 フォルダだけなら、分類のためのモデル呼び出しは省きます。
 
-各セッションには担当グループの差分と、共通の解決済みコメント履歴を渡します。ディレクトリをまたぐ変更をまとめて確認する場合は `1` を指定します。結果を 1 つにまとめますが、いずれかのセッションが失敗するとレビュー全体が失敗します。
+各グループは独立した OpenCode プロセスで、担当の差分だけを受け取ります。`LLM_AGENT_CONCURRENT` は同時実行数の上限です。既定値の `1` ではグループを順番に、`2` では最大 2 グループずつレビューします。すべての変更フォルダが重複なく割り当てられているかを検証し、分類に失敗した場合はフォルダごとに分けてレビューします。差分を安全に分けられない場合や、いずれかのレビューが失敗した場合はエラーになります。
 
-レビュー Action はアップロード用の `review-file` と、結果をワークフローで直接利用するための `review-json` を出力します。
+レビュー Action は指摘と照合結果を含む `review-file` と、投稿前の指摘一覧である `review-json` を出力します。投稿ジョブは現在のスレッドを確認してから、投稿・編集・Resolve を行います。
 
 ### 投稿 Action の入力
 
@@ -140,7 +155,7 @@ API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定し�
 | --- | --- | --- |
 | `pr-number` | GitHub の PR 番号 | 必須 |
 | `review-file` | ダウンロードしたレビュー結果の JSON ファイルの絶対パス | 必須 |
-| `github-token` | `pull-requests: write` 権限を持つ GitHub トークン | 必須 |
+| `github-token` | 投稿用の `pull-requests: write` と、Outdated の Resolve 用の `contents: write` を持つ GitHub トークン | 必須 |
 | `repository` | `owner/repo` 形式の GitHub リポジトリ | ワークフローのリポジトリ |
 
 ## ローカル CLI
@@ -156,8 +171,10 @@ cargo install --path . --locked
 ```sh
 export LLM_API_URL=https://llm.example.com/v1
 export LLM_MODEL_ID=team/reviewer
-sentinel review --base main
+sentinel review --base main --language ja
 ```
+
+`--language ja`、`--language en`、または環境変数 `SENTINEL_LANGUAGE` で言語を指定できます。対象は指摘の見出し・説明・根拠・修正案です。JSON のキー、分類・重大度ラベル、ファイルパスは既存の形式を使います。
 
 OpenCode ネイティブ設定を使う場合は、`--model` と、必要に応じて `--providers` や `SENTINEL_PROVIDER_API_KEY` を指定します。API モード用の環境変数は設定しませんが、`LLM_AGENT_CONCURRENT` は指定できます。
 
@@ -166,16 +183,16 @@ OpenCode ネイティブ設定を使う場合は、`--model` と、必要に応�
 ### 実装方針
 
 1. 2 つの ref をコミットに解決し、サイズ上限付きで差分を取得します。差分が空なら OpenCode を起動せず、指摘なしの結果を返します。
-2. 差分全体またはグループごとに `opencode run --standalone` を実行し、標準入力にレビューの指示と差分を渡します。各セッションは専用の一時作業ディレクトリを使い、プロジェクトの設定の自動検出と Agent のツールを無効にします。
+2. レビュー対象を役割ごとに分けます。`opencode run --standalone` の標準入力にレビューの指示と担当差分を渡します。各セッションは専用の一時作業ディレクトリを使い、プロジェクトの設定の自動検出と Agent のツールを無効にします。
 3. 結果を Rust で検証し、集約します。実行や検証に失敗した場合は、標準エラー出力に理由を表示し、終了コードを非ゼロにします。
 
 [OpenCode SDK](https://opencode.ai/docs/build/sdk/) と [HTTP クライアント](https://opencode.ai/docs/build/client/) は、TypeScript 向けの `@opencode/sdk` と `@opencode/client` として提供されています。Rust では、サーバーを起動してセッション API を管理する代わりに、[公式 CLI](https://opencode.ai/docs/cli/commands/#run) を使います。CLI の JSONL は実行イベントであり、指摘のスキーマではありません。Sentinel は実行の完了を確認したうえで、応答テキストを取り出して別途検証します。これらのイベント仕様に合わせて、OpenCode のバージョンを固定しています。
 
-ローカルレビューでは指摘の形式を検証し、投稿 Action では GitHub の PR 差分と指摘の位置を照合します。機能境界の検出、機能ごとのセッション、機能横断レビュー、リポジトリ全体の参照、レビュースレッドの自動解決、マージ制御は後続フェーズの範囲です。
+レビューでは指摘の形式と、担当グループのファイルかどうかを確認します。投稿 Action では GitHub の PR 差分と指摘の位置を照合します。グループ間の専用レビュー、リポジトリ全体の参照、マージ制御は後続フェーズの範囲です。
 
 ### 信頼境界
 
-信頼できるワークフローの入力と Sentinel のコードを使ってください。削除された行を含む Git の差分と、取得できた PR のレビュー履歴を設定したモデルに送信します。そのデータを送信してよいプロバイダーを選んでください。認証情報は URL や `providers` に含めず、`LLM_API_KEY`（ネイティブ設定の場合は `api-key` または `SENTINEL_PROVIDER_API_KEY`）で渡してください。
+信頼できるワークフローの入力と Sentinel のコードを使ってください。レビューでは、削除された行を含む Git の差分を設定したモデルに送信します。照合では、新しい指摘と、行範囲が重なる候補スレッドの先頭コメントを送信します。そのデータを送信してよいプロバイダーを選んでください。認証情報は URL や `providers` に含めず、`LLM_API_KEY`（ネイティブ設定の場合は `api-key` または `SENTINEL_PROVIDER_API_KEY`）で渡してください。
 
 `providers` の上限は 64 KiB です。選択したプロバイダーの定義だけを使い、レビュー用 Agent と権限ルールは Sentinel が生成します。`{env:...}` と `{file:...}` による置換には対応しません。普段の OpenCode セッションや認証情報は読み込まず、GitHub トークンは OpenCode に渡しません。
 

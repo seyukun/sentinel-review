@@ -8,6 +8,9 @@ inputs:
   head:
     description: Git head ref (defaults to HEAD)
     required: false
+  language:
+    description: Language for review text (ja for Japanese, en for English)
+    required: false
   LLM_API_TYPE:
     description: API type (completions, responses, or anthropic)
     required: false
@@ -24,7 +27,7 @@ inputs:
     description: Reasoning effort override for the configured API and model
     required: false
   LLM_AGENT_CONCURRENT:
-    description: Maximum number of concurrent review sessions (positive integer)
+    description: Maximum concurrent review sessions (positive integer, 1 runs groups in sequence)
     required: false
   model:
     description: OpenCode model in provider/model[#variant] form
@@ -48,10 +51,10 @@ inputs:
 
 outputs:
   review-json:
-    description: Compact JSON review result
+    description: Compact JSON findings before publication
     value: ${{ steps.review.outputs.review-json }}
   review-file:
-    description: Absolute path to the review artifact on this runner
+    description: Absolute path to the review artifact with findings and thread matches
     value: ${{ steps.review.outputs.review-file }}
 
 runs:
@@ -107,6 +110,7 @@ runs:
         SENTINEL_TOOLS: ${{ steps.setup.outputs.tools }}
         SENTINEL_BASE: ${{ inputs.base }}
         SENTINEL_HEAD: ${{ inputs.head }}
+        SENTINEL_LANGUAGE: ${{ inputs.language }}
         SENTINEL_PR_NUMBER: ${{ github.event.pull_request.number }}
         GH_TOKEN: ${{ github.token }}
         LLM_API_TYPE: ${{ inputs.LLM_API_TYPE }}
@@ -126,8 +130,8 @@ runs:
         # 空の任意入力の除去
         for name in LLM_API_TYPE LLM_API_URL LLM_MODEL_ID LLM_API_KEY \
           LLM_REASONING_EFFORT LLM_AGENT_CONCURRENT \
-          SENTINEL_HEAD SENTINEL_MODEL SENTINEL_PROVIDERS SENTINEL_PROVIDER_API_KEY \
-          SENTINEL_TIMEOUT_SECONDS SENTINEL_FORMAT; do
+          SENTINEL_HEAD SENTINEL_LANGUAGE SENTINEL_MODEL SENTINEL_PROVIDERS \
+          SENTINEL_PROVIDER_API_KEY SENTINEL_TIMEOUT_SECONDS SENTINEL_FORMAT; do
           [[ -n "${!name:-}" ]] || unset "$name"
         done
 

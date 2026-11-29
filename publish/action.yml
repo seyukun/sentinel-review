@@ -6,7 +6,7 @@ inputs:
     description: Path to the review artifact
     required: true
   github-token:
-    description: GitHub token with pull-requests write permission
+    description: GitHub token with pull-requests write permission and contents write permission for resolving outdated threads
     required: true
   pr-number:
     description: Pull request number

@@ -3,6 +3,10 @@ name: Sentinel Review
 on:
   workflow_call:
     inputs:
+      language:
+        description: Language for review text (ja for Japanese, en for English)
+        type: string
+        required: false
       LLM_API_TYPE:
         description: API type (completions, responses, or anthropic)
         type: string
@@ -20,7 +24,7 @@ on:
         type: string
         required: false
       LLM_AGENT_CONCURRENT:
-        description: Maximum number of concurrent review sessions (positive integer)
+        description: Maximum concurrent review sessions (positive integer, 1 runs groups in sequence)
         type: number
         required: false
         default: 1
@@ -42,6 +46,11 @@ on:
       api-key:
         description: OpenCode provider API key
         required: false
+
+# 同じ PR での既存コメントの照合と投稿の直列化
+concurrency:
+  group: sentinel-review-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   review:
@@ -77,6 +86,7 @@ jobs:
         with:
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
+          language: ${{ inputs.language }}
           LLM_API_TYPE: ${{ inputs.LLM_API_TYPE }}
           LLM_API_URL: ${{ inputs.LLM_API_URL }}
           LLM_MODEL_ID: ${{ inputs.LLM_MODEL_ID }}
@@ -101,7 +111,8 @@ jobs:
     if: needs.review.outputs.artifact-id != ''
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      # Outdated スレッドの Resolve に必要な権限
+      contents: write
       pull-requests: write
     steps:
       - name: Check out Sentinel
