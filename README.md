@@ -188,7 +188,7 @@ The review engine uses only the selected provider's definition from `providers` 
 
 The workspace and tool restrictions are not an OS sandbox or a network filter. This version is not intended to run on untrusted pull requests with privileged credentials. Local Git metadata and configuration, host-managed OpenCode settings, and the explicitly selected provider remain trusted.
 
-Sentinel uses Git's textual diff; it does not request binary patches or expand submodules. Patches that reach 128 KiB or are not valid UTF-8 are rejected rather than silently truncated.
+Sentinel uses Git's textual diff; it does not request binary patches or expand submodules. Patches that reach 512 KiB or are not valid UTF-8 are rejected rather than silently truncated.
 
 ## Development checks
 

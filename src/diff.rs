@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 // Gitの標準出力のサイズ上限
-const STDOUT_LIMIT: usize = 128 * 1024;
+const STDOUT_LIMIT: usize = 512 * 1024;
 
 // 解決済みコミットと差分
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -117,7 +117,8 @@ fn git_stdout(command: &mut Command, operation: &str) -> Result<String> {
     result.with_context(|| format!("could not read git {operation} stdout"))?;
     ensure!(
         !at_limit,
-        "git {operation} stdout reached the 128 KiB limit"
+        "git {operation} stdout reached the {} KiB limit",
+        STDOUT_LIMIT / 1024
     );
     ensure!(status.success(), "git {operation} failed ({status})");
 
@@ -228,6 +229,26 @@ mod tests {
         assert!(committed_diff(repo, &left, &right).is_err());
     }
 
+    // 旧上限を超えたPRと同等以上の差分が末尾まで保持されることの確認
+    #[test]
+    fn preserves_large_text_patches() {
+        let dir = repo();
+        let repo = dir.path();
+        run_git(repo, &["switch", "-c", "feature"]);
+        let line = "This line of text must be preserved in the Git patch without truncation.\n";
+        let line_count = 3_650;
+        let contents = line.repeat(line_count) + "last line\n";
+        commit_file(repo, "large.txt", contents.as_bytes());
+
+        let change = committed_diff(repo, "base", "HEAD").unwrap();
+        assert!(change.patch.len() >= 270_085);
+        assert!(change.patch.ends_with("+last line\n"));
+        assert_eq!(
+            change.patch.matches(&format!("+{line}")).count(),
+            line_count
+        );
+    }
+
     // サイズ上限を超える差分の拒否確認
     #[test]
     fn rejects_oversize_patches() {
@@ -236,7 +257,7 @@ mod tests {
         run_git(repo, &["switch", "-c", "feature"]);
         commit_file(repo, "large.txt", &vec![b'x'; STDOUT_LIMIT * 2]);
         let error = committed_diff(repo, "base", "HEAD").unwrap_err();
-        assert!(error.to_string().contains("128 KiB"), "{error:#}");
+        assert!(error.to_string().contains("512 KiB"), "{error:#}");
     }
 
     // UTF-8でない差分の拒否確認
