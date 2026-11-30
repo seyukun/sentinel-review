@@ -26,6 +26,12 @@ inputs:
   LLM_REASONING_EFFORT:
     description: Reasoning effort override for the configured API and model
     required: false
+  LLM_MAX_INPUT_TOKENS:
+    description: API-mode input token limit and shared context window (optional decimal K or M suffix)
+    required: false
+  LLM_MAX_OUTPUT_TOKENS:
+    description: API-mode output token limit (optional decimal K or M suffix)
+    required: false
   LLM_AGENT_CONCURRENT:
     description: Maximum concurrent review sessions (positive integer, 1 runs groups in sequence)
     required: false
@@ -118,6 +124,8 @@ runs:
         LLM_MODEL_ID: ${{ inputs.LLM_MODEL_ID }}
         LLM_API_KEY: ${{ inputs.LLM_API_KEY }}
         LLM_REASONING_EFFORT: ${{ inputs.LLM_REASONING_EFFORT }}
+        LLM_MAX_INPUT_TOKENS: ${{ inputs.LLM_MAX_INPUT_TOKENS }}
+        LLM_MAX_OUTPUT_TOKENS: ${{ inputs.LLM_MAX_OUTPUT_TOKENS }}
         LLM_AGENT_CONCURRENT: ${{ inputs.LLM_AGENT_CONCURRENT }}
         SENTINEL_MODEL: ${{ inputs.model }}
         SENTINEL_PROVIDERS: ${{ inputs.providers }}
@@ -129,7 +137,7 @@ runs:
 
         # 空の任意入力の除去
         for name in LLM_API_TYPE LLM_API_URL LLM_MODEL_ID LLM_API_KEY \
-          LLM_REASONING_EFFORT LLM_AGENT_CONCURRENT \
+          LLM_REASONING_EFFORT LLM_MAX_INPUT_TOKENS LLM_MAX_OUTPUT_TOKENS LLM_AGENT_CONCURRENT \
           SENTINEL_HEAD SENTINEL_LANGUAGE SENTINEL_MODEL SENTINEL_PROVIDERS \
           SENTINEL_PROVIDER_API_KEY SENTINEL_TIMEOUT_SECONDS SENTINEL_FORMAT; do
           [[ -n "${!name:-}" ]] || unset "$name"

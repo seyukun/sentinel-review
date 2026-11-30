@@ -45,6 +45,8 @@ jobs:
           LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT }}
+          LLM_MAX_INPUT_TOKENS: ${{ vars.LLM_MAX_INPUT_TOKENS }}
+          LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
           LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
           timeout-seconds: '300'
           working-directory: pull-request

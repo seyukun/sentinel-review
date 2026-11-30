@@ -22,6 +22,8 @@ steps:
       LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
       LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
       LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT }}
+      LLM_MAX_INPUT_TOKENS: ${{ vars.LLM_MAX_INPUT_TOKENS }}
+      LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
       LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
 ```
 
@@ -31,7 +33,7 @@ The review step runs OpenCode and outputs `review-file`. It does not post to the
 
 ### PR workflow example
 
-Save this workflow as `.github/workflows/sentinel-review.yml`. It is intended for trusted same-repository PRs on GitHub.com and skips fork PRs. Set `LLM_API_URL` and `LLM_MODEL_ID` as repository variables (`vars`), or write their values directly in `with`. If the API requires authentication, add the `LLM_API_KEY` repository secret. Leave `LLM_API_TYPE`, `LLM_REASONING_EFFORT`, and `LLM_AGENT_CONCURRENT` unset or empty to use the defaults below.
+Save this workflow as `.github/workflows/sentinel-review.yml`. It is intended for trusted same-repository PRs on GitHub.com and skips fork PRs. Set `LLM_API_URL` and `LLM_MODEL_ID` as repository variables (`vars`), or write their values directly in `with`. If the API requires authentication, add the `LLM_API_KEY` repository secret. The other repository variables shown are optional; leave them unset or empty to use the defaults below.
 
 ```yaml
 name: Sentinel Review
@@ -68,6 +70,8 @@ jobs:
           LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT }}
+          LLM_MAX_INPUT_TOKENS: ${{ vars.LLM_MAX_INPUT_TOKENS }}
+          LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
           LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -111,7 +115,7 @@ The review job needs `pull-requests: read` for comparison. The publisher recheck
 
 ### Review action inputs
 
-In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates the OpenCode JSON configuration automatically. Leave `LLM_API_TYPE`, `LLM_API_URL`, `LLM_MODEL_ID`, `LLM_API_KEY`, and `LLM_REASONING_EFFORT` unset when using native OpenCode inputs (`model`, `providers` including `{}`, or `api-key`). `LLM_AGENT_CONCURRENT` works in both modes.
+In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates the OpenCode JSON configuration automatically. Leave `LLM_API_TYPE`, `LLM_API_URL`, `LLM_MODEL_ID`, `LLM_API_KEY`, `LLM_REASONING_EFFORT`, `LLM_MAX_INPUT_TOKENS`, and `LLM_MAX_OUTPUT_TOKENS` unset when using native OpenCode inputs (`model`, `providers` including `{}`, or `api-key`). `LLM_AGENT_CONCURRENT` works in both modes.
 
 | Input | Description | Default |
 | --- | --- | --- |
@@ -123,6 +127,8 @@ In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates t
 | `LLM_MODEL_ID` | Model ID sent to the API (for example, `team/reviewer`) | Unset |
 | `LLM_API_KEY` | API key from GitHub Secrets, only if authentication is required | Unset |
 | `LLM_REASONING_EFFORT` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Supported levels depend on the API and model. `none` and `minimal` are invalid for `anthropic`. Omit this input if the API or model does not support setting reasoning effort. | No override |
+| `LLM_MAX_INPUT_TOKENS` | Input token limit and shared context window in API mode | OpenCode defaults |
+| `LLM_MAX_OUTPUT_TOKENS` | Output token limit per request in API mode | OpenCode default |
 | `LLM_AGENT_CONCURRENT` | Maximum number of concurrent review sessions (positive integer) | `1` |
 | `model` | Native OpenCode `provider/model`, optionally with `#variant` | Required in native mode |
 | `providers` | Native [OpenCode provider definitions](https://opencode.ai/docs/providers/) as a JSON object, including custom endpoints and request settings | `{}` |
@@ -130,6 +136,10 @@ In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates t
 | `timeout-seconds` | Timeout per OpenCode review session, in seconds (positive integer) | `120` |
 | `format` | Output format | `json` (only supported value) |
 | `working-directory` | Path to the repository to review, relative to the workflow workspace | `.` |
+
+Use a positive integer written in ASCII digits, optionally followed by `K` or `k` (×1,000) or `M` or `m` (×1,000,000). For example, `128K` is 128,000 tokens and `1M` is 1,000,000 tokens. You can set either option on its own; leave it unset or empty to preserve OpenCode's default for that field. For a custom model without a catalog entry, OpenCode defaults to a 200,000-token context window, a 32,000-token output limit, and no explicit input limit.
+
+Use the model's advertised context window as-is for `LLM_MAX_INPUT_TOKENS`. This value sets both the OpenCode input limit and the shared input/output window, so the input and output maxima may not be usable at the same time. OpenCode V2.4.2 adjusts the requested output for the remaining context and caps it at 256,000 tokens. The provider and model can enforce lower limits. Sentinel delegates token budgeting to OpenCode; these settings do not change patch batching or review timeouts.
 
 When the diff touches multiple folders, Sentinel asks the model once to group them by responsibility, using changed file paths and short samples from the diff. It can separate nested folders such as `src/ui` and `src/api`. Files at the repository root start as one group. A change to just one folder skips the grouping call.
 
@@ -158,17 +168,17 @@ Install stable Rust with Cargo, Git 2.45 or later, and the official [OpenCode V2
 cargo install --path . --locked
 ```
 
-Set the same `LLM_API_URL` and `LLM_MODEL_ID` environment variables. `LLM_API_TYPE`, `LLM_REASONING_EFFORT`, and `LLM_AGENT_CONCURRENT` are also optional environment variables. Provide `LLM_API_KEY` in the environment if authentication is required. Run from the repository to review:
+Set the same `LLM_API_URL` and `LLM_MODEL_ID` environment variables. `LLM_API_TYPE`, `LLM_REASONING_EFFORT`, and `LLM_AGENT_CONCURRENT` are also optional environment variables. Provide `LLM_API_KEY` in the environment if authentication is required. To set either token limit, use `--llm-max-input-tokens` or `--llm-max-output-tokens`, or set the corresponding `LLM_MAX_INPUT_TOKENS` or `LLM_MAX_OUTPUT_TOKENS` environment variable. Flags take precedence. Run from the repository to review:
 
 ```sh
 export LLM_API_URL=https://llm.example.com/v1
 export LLM_MODEL_ID=team/reviewer
-sentinel review --base main --language en
+sentinel review --base main --language en --llm-max-input-tokens 1M --llm-max-output-tokens 128K
 ```
 
 Use `--language en` or `--language ja`, or set `SENTINEL_LANGUAGE`. This sets the language of the generated title, description, evidence, and suggestion. JSON keys, category and severity labels, and file paths keep their existing format.
 
-For native OpenCode settings, use `--model`, optional `--providers`, and `SENTINEL_PROVIDER_API_KEY` if needed. Leave the API-mode variables unset; `LLM_AGENT_CONCURRENT` can still be set.
+For native OpenCode settings, use `--model`, optional `--providers`, and `SENTINEL_PROVIDER_API_KEY` if needed. Leave the API-mode flags and variables unset; `LLM_AGENT_CONCURRENT` can still be set.
 
 Sentinel reviews committed changes from the merge base to the head. JSON goes to stdout; an empty diff returns `{"findings":[]}` without starting OpenCode. Run and validation errors go to stderr and produce a nonzero exit code. Finding severity does not affect the exit code. OpenCode event streams that reach 1 MiB are rejected. In parallel mode, combined assistant responses must not exceed 1 MiB.
 

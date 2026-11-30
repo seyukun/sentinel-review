@@ -6,6 +6,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
+    num::NonZeroU32,
     time::Duration,
 };
 
@@ -191,6 +192,8 @@ pub(crate) struct LlmOptions<'a> {
     pub(crate) api_key: Option<OsString>,
     pub(crate) api_type: Option<ApiType>,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) max_input_tokens: Option<NonZeroU32>,
+    pub(crate) max_output_tokens: Option<NonZeroU32>,
 }
 
 // OpenCode実行用のモデル指定と隔離設定
@@ -214,12 +217,16 @@ impl Config {
             || llm.model_id.is_some()
             || llm_api_key.is_some()
             || llm.api_type.is_some()
-            || llm.reasoning_effort.is_some();
+            || llm.reasoning_effort.is_some()
+            || llm.max_input_tokens.is_some()
+            || llm.max_output_tokens.is_some();
         let (model, providers, api_key) = if has_llm_settings {
             // モードの混在と互換設定のペア欠落の拒否
             ensure!(
                 model.is_none() && providers.is_none() && legacy_api_key.is_none(),
-                "LLM_API_URL, LLM_MODEL_ID, LLM_API_KEY, LLM_API_TYPE, and LLM_REASONING_EFFORT cannot be combined with --model (SENTINEL_MODEL), --providers (SENTINEL_PROVIDERS), or SENTINEL_PROVIDER_API_KEY"
+                "LLM_API_URL, LLM_MODEL_ID, LLM_API_KEY, LLM_API_TYPE, LLM_REASONING_EFFORT, \
+                 LLM_MAX_INPUT_TOKENS, and LLM_MAX_OUTPUT_TOKENS cannot be combined with \
+                 --model (SENTINEL_MODEL), --providers (SENTINEL_PROVIDERS), or SENTINEL_PROVIDER_API_KEY"
             );
             let (url, model_id) = llm
                 .url
@@ -243,6 +250,15 @@ impl Config {
                 settings[field] = json!(effort);
             }
 
+            let mut model_config = json!({ "modelID": model_id });
+            if let Some(input) = llm.max_input_tokens {
+                // 指定された入力上限を入出力の共有枠にも使う
+                model_config["limit"] = json!({ "input": input, "context": input });
+            }
+            if let Some(output) = llm.max_output_tokens {
+                model_config["limit"]["output"] = json!(output);
+            }
+
             // OpenCode内の固定モデル参照とAPI側のモデルIDの分離
             const PROVIDER: &str = "sentinel-llm";
             const MODEL: &str = "review";
@@ -250,7 +266,7 @@ impl Config {
                 PROVIDER: {
                     "package": api_type.package(),
                     "settings": settings,
-                    "models": { MODEL: { "modelID": model_id } },
+                    "models": { MODEL: model_config },
                 }
             });
             (
@@ -642,6 +658,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sets_only_supplied_compatible_model_limits() {
+        let input = NonZeroU32::new(1_000_000);
+        let output = NonZeroU32::new(128_000);
+        for (max_input_tokens, max_output_tokens, expected) in [
+            (
+                input,
+                None,
+                json!({"input": 1_000_000, "context": 1_000_000}),
+            ),
+            (None, output, json!({"output": 128_000})),
+            (
+                input,
+                output,
+                json!({"input": 1_000_000, "context": 1_000_000, "output": 128_000}),
+            ),
+        ] {
+            let options = || LlmOptions {
+                max_input_tokens,
+                max_output_tokens,
+                ..Default::default()
+            };
+            let error = Config::new(None, None, options(), None).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "LLM_API_URL and LLM_MODEL_ID must be set together"
+            );
+
+            let config = Config::new(
+                None,
+                None,
+                LlmOptions {
+                    url: Some("https://example.test/v1"),
+                    model_id: Some("team/reviewer"),
+                    ..options()
+                },
+                None,
+            )
+            .unwrap();
+            let isolated: Value = serde_json::from_str(&config.content).unwrap();
+            assert_eq!(
+                isolated["providers"]["sentinel-llm"]["models"]["review"],
+                json!({"modelID": "team/reviewer", "limit": expected})
+            );
+        }
+    }
+
     // プロトコル別のパッケージと推論強度の設定
     #[test]
     fn routes_compatible_api_and_reasoning_effort() {
@@ -764,6 +827,7 @@ mod tests {
                 api_key: api_key.map(OsString::from),
                 api_type,
                 reasoning_effort,
+                ..Default::default()
             };
             let error = Config::new(None, None, llm, None)
                 .err()
@@ -827,7 +891,9 @@ mod tests {
             .expect("mixed provider settings accepted");
             assert_eq!(
                 error.to_string(),
-                "LLM_API_URL, LLM_MODEL_ID, LLM_API_KEY, LLM_API_TYPE, and LLM_REASONING_EFFORT cannot be combined with --model (SENTINEL_MODEL), --providers (SENTINEL_PROVIDERS), or SENTINEL_PROVIDER_API_KEY"
+                "LLM_API_URL, LLM_MODEL_ID, LLM_API_KEY, LLM_API_TYPE, LLM_REASONING_EFFORT, \
+                 LLM_MAX_INPUT_TOKENS, and LLM_MAX_OUTPUT_TOKENS cannot be combined with \
+                 --model (SENTINEL_MODEL), --providers (SENTINEL_PROVIDERS), or SENTINEL_PROVIDER_API_KEY"
             );
         }
     }

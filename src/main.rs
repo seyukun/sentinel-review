@@ -8,6 +8,7 @@ mod worker;
 
 use std::{
     env,
+    ffi::OsStr,
     io::{self, Write},
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
@@ -15,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum, builder::TypedValueParser, error::ErrorKind};
 
 use review::{Language, ReviewArtifact};
 
@@ -99,6 +100,26 @@ enum Command {
         llm_reasoning_effort: Option<opencode::ReasoningEffort>,
         #[arg(
             long,
+            env = env_unless_empty("LLM_MAX_INPUT_TOKENS"),
+            value_name = "TOKENS",
+            value_parser = TokenLimitParser,
+            hide_env_values = true,
+            allow_hyphen_values = true,
+            help = "API-mode input limit and shared context window (positive integer, optional decimal K or M suffix)"
+        )]
+        llm_max_input_tokens: Option<NonZeroU32>,
+        #[arg(
+            long,
+            env = env_unless_empty("LLM_MAX_OUTPUT_TOKENS"),
+            value_name = "TOKENS",
+            value_parser = TokenLimitParser,
+            hide_env_values = true,
+            allow_hyphen_values = true,
+            help = "API-mode output token limit (positive integer, optional decimal K or M suffix)"
+        )]
+        llm_max_output_tokens: Option<NonZeroU32>,
+        #[arg(
+            long,
             env = env_unless_empty("LLM_AGENT_CONCURRENT"),
             value_name = "N",
             default_value = "1",
@@ -155,6 +176,46 @@ fn positive_concurrency(value: &str) -> Result<NonZeroUsize, &'static str> {
     value.parse().map_err(|_| INVALID)
 }
 
+fn positive_token_limit(value: &str) -> Option<NonZeroU32> {
+    let (digits, scale) = if let Some(digits) = value.strip_suffix(['K', 'k']) {
+        (digits, 1_000)
+    } else if let Some(digits) = value.strip_suffix(['M', 'm']) {
+        (digits, 1_000_000)
+    } else {
+        (value, 1)
+    };
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    NonZeroU32::new(digits.parse::<u32>().ok()?.checked_mul(scale)?)
+}
+
+// トークン上限のエラーには入力値を表示しない
+#[derive(Clone)]
+struct TokenLimitParser;
+
+impl TypedValueParser for TokenLimitParser {
+    type Value = NonZeroU32;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        value.to_str().and_then(positive_token_limit).ok_or_else(|| {
+            let arg = arg.map_or_else(|| "token limit".to_owned(), ToString::to_string);
+            clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!(
+                    "invalid value for '{arg}': expected a positive decimal integer with an optional K or M suffix, up to 4,294,967,295 tokens"
+                ),
+            )
+            .with_cmd(cmd)
+        })
+    }
+}
+
 // レビューと公開コマンドの振り分け
 fn main() -> Result<()> {
     match Cli::parse().command {
@@ -168,6 +229,8 @@ fn main() -> Result<()> {
             llm_model_id,
             llm_api_type,
             llm_reasoning_effort,
+            llm_max_input_tokens,
+            llm_max_output_tokens,
             llm_agent_concurrent,
             timeout_seconds,
             format: Format::Json,
@@ -185,6 +248,8 @@ fn main() -> Result<()> {
                     api_key: env::var_os("LLM_API_KEY"),
                     api_type: llm_api_type,
                     reasoning_effort: llm_reasoning_effort,
+                    max_input_tokens: llm_max_input_tokens,
+                    max_output_tokens: llm_max_output_tokens,
                 },
                 env::var_os(opencode::PROVIDER_API_KEY_ENV),
             )?,
@@ -301,6 +366,55 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn parses_decimal_token_limits() {
+        for (value, expected) in [
+            ("1", 1),
+            ("32k", 32_000),
+            ("2K", 2_000),
+            ("1M", 1_000_000),
+            ("2m", 2_000_000),
+            ("4294967295", u32::MAX),
+        ] {
+            assert_eq!(positive_token_limit(value), NonZeroU32::new(expected));
+        }
+        for value in [
+            "",
+            "0",
+            "0K",
+            "1 ",
+            "+1",
+            "-1",
+            "1 K",
+            "1.5M",
+            "1_000",
+            "1e3",
+            "K",
+            "1KM",
+            "1KB",
+            "\u{ff11}",
+            "4294967296",
+            "4294968K",
+            "4295M",
+        ] {
+            assert_eq!(positive_token_limit(value), None, "accepted {value:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_token_limits_without_echoing_input() {
+        for flag in ["--llm-max-input-tokens", "--llm-max-output-tokens"] {
+            let error =
+                Cli::try_parse_from(["sentinel", "review", "--base=HEAD", flag, "-private-marker"])
+                    .err()
+                    .unwrap();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+            let message = error.to_string();
+            assert!(message.contains(flag));
+            assert!(!message.contains("private-marker"));
+        }
     }
 
     // 言語コードの完全一致の検証
