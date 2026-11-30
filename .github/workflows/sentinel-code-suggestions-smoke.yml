@@ -1,0 +1,65 @@
+name: Sentinel code suggestions smoke test
+
+on:
+  pull_request:
+    branches: [develop]
+
+jobs:
+  publish:
+    if: >-
+      github.server_url == 'https://github.com' &&
+      github.repository == 'seyukun/sentinel-review' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'feat/github-code-suggestions-smoke'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Write fixture findings
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Actions expressions ignore case; Git refs do not.
+          test "$GITHUB_HEAD_REF" = 'feat/github-code-suggestions-smoke'
+          jq --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
+            '{base: $base, head: $head, review: .}' \
+            > "$RUNNER_TEMP/sentinel-suggestions.json" <<'JSON'
+          {
+            "findings": [
+              {
+                "category": "bug",
+                "severity": "medium",
+                "file": "fixtures/code_suggestions.py",
+                "line": 2,
+                "title": "Addition subtracts the right operand.",
+                "description": "Adding 5 and 2 returns 3 instead of 7.",
+                "evidence": "    return left - right",
+                "suggestion": {"code": "    return left + right"}
+              },
+              {
+                "category": "bug",
+                "severity": "medium",
+                "file": "fixtures/code_suggestions.py",
+                "line": 7,
+                "title": "Rectangle area returns the perimeter.",
+                "description": "A rectangle of width 3 and height 4 returns 14 instead of 12.",
+                "evidence": "    area = width + height\n    return area * 2",
+                "suggestion": {"start_line": 6, "code": "    area = width * height\n    return area"}
+              }
+            ]
+          }
+          JSON
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: a71b27b273bac90d392242fb45af07443164e9bf
+          path: sentinel
+          persist-credentials: false
+      - uses: ./sentinel/publish
+        with:
+          review-file: ${{ runner.temp }}/sentinel-suggestions.json
+          pr-number: ${{ github.event.pull_request.number }}
+          github-token: ${{ github.token }}
