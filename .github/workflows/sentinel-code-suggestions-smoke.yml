@@ -4,62 +4,95 @@ on:
   pull_request:
     branches: [develop]
 
+# 同じ PR での既存コメントの照合と投稿の直列化
+concurrency:
+  group: sentinel-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
-  publish:
+  review:
     if: >-
       github.server_url == 'https://github.com' &&
       github.repository == 'seyukun/sentinel-review' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'feat/github-code-suggestions-smoke'
+      github.head_ref == 'feat/github-code-suggestions-smoke' &&
+      github.event.pull_request.number == 7 &&
+      github.event.pull_request.draft &&
+      vars.LLM_API_URL != '' &&
+      vars.LLM_MODEL_ID != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: Write fixture findings
+      - name: Check exact smoke branch
         shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Actions expressions ignore case; Git refs do not.
           test "$GITHUB_HEAD_REF" = 'feat/github-code-suggestions-smoke'
-          jq --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
-            '{base: $base, head: $head, review: .}' \
-            > "$RUNNER_TEMP/sentinel-suggestions.json" <<'JSON'
-          {
-            "findings": [
-              {
-                "category": "bug",
-                "severity": "medium",
-                "file": "fixtures/code_suggestions.py",
-                "line": 2,
-                "title": "Addition subtracts the right operand.",
-                "description": "Adding 5 and 2 returns 3 instead of 7.",
-                "evidence": "    return left - right",
-                "suggestion": {"code": "    return left + right"}
-              },
-              {
-                "category": "bug",
-                "severity": "medium",
-                "file": "fixtures/code_suggestions.py",
-                "line": 7,
-                "title": "Rectangle area returns the perimeter.",
-                "description": "A rectangle of width 3 and height 4 returns 14 instead of 12.",
-                "evidence": "    area = width + height\n    return area * 2",
-                "suggestion": {"start_line": 6, "code": "    area = width * height\n    return area"}
-              }
-            ]
-          }
-          JSON
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Check out Sentinel
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: a71b27b273bac90d392242fb45af07443164e9bf
+          ref: a6e5204e187718b43ff63e88f8b3154997854098
           path: sentinel
           persist-credentials: false
+      - name: Check out pull request
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pull-request
+          fetch-depth: 0
+          persist-credentials: false
+      - id: review
+        uses: ./sentinel
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          language: ja
+          LLM_API_TYPE: ${{ vars.LLM_API_TYPE }}
+          LLM_API_URL: ${{ vars.LLM_API_URL }}
+          LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT }}
+          LLM_MAX_INPUT_TOKENS: ${{ vars.LLM_MAX_INPUT_TOKENS }}
+          LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
+          LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
+          timeout-seconds: '300'
+          working-directory: pull-request
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sentinel-review-${{ github.run_attempt }}-${{ job.check_run_id }}
+          path: ${{ steps.review.outputs.review-file }}
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: review
+    if: needs.review.outputs.artifact-id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # Outdated スレッドの Resolve に必要な権限
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out Sentinel
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: a6e5204e187718b43ff63e88f8b3154997854098
+          path: sentinel
+          persist-credentials: false
+      - id: result
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.review.outputs.artifact-id }}
+          path: ${{ runner.temp }}/sentinel-result
       - uses: ./sentinel/publish
         with:
-          review-file: ${{ runner.temp }}/sentinel-suggestions.json
           pr-number: ${{ github.event.pull_request.number }}
+          review-file: ${{ steps.result.outputs.download-path }}/review.json
           github-token: ${{ github.token }}
