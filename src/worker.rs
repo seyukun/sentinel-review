@@ -430,8 +430,7 @@ mod tests {
     fn finding_response(file: &str) -> String {
         json!({"findings": [{
             "category": "test", "severity": "low", "file": file,
-            "title": "Title", "description": "Description", "evidence": "Evidence",
-            "suggestion": "Suggestion"
+            "title": "Title", "description": "Description", "evidence": "Evidence"
         }]})
         .to_string()
     }

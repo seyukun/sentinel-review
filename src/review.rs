@@ -11,7 +11,7 @@ use crate::{diff::is_commit_id, github::ReviewThread};
 const INSTRUCTIONS: &str = concat!(
     "\
 Use `i-have-adhd` only to guide the writing style of `title` and `description`.
-Its examples illustrate style only. Put any next action only in `suggestion`.
+Its examples illustrate style only. Put proposed code changes only in `suggestion`.
 
 Use `ponytail` only to prefer the smallest complete, safe fix in `suggestion`.
 Use `ponytail-review` only to select findings and check evidence in the supplied
@@ -53,10 +53,11 @@ thread can still match. Omit distinct or uncertain matches, including different
 issues on the same line or issues with similar symptoms.
 
 Set should_update to true only if the comment is `editable`, the finding adds
-or corrects actionable information, and its title, description, and suggestion
-can replace the whole body without losing useful, still-valid details. The
-evidence field is not displayed. Set false for rewording, cosmetic changes, or
-uncertainty about the replacement.
+or corrects actionable information, and its title, description, and optional
+suggestion can replace the whole body without losing useful, still-valid
+details. Adding a complete code replacement for the existing comment's exact
+range counts as actionable. The evidence field is not displayed. Set false for
+rewording, cosmetic changes, or uncertainty about the replacement.
 
 Return only a raw JSON array of [finding_index, comment_index, should_update_bool]
 triples, with JSON booleans and no Markdown or extra text. Use each finding and
@@ -86,7 +87,7 @@ pub(crate) fn prompt(patch: &str, language: Option<Language>) -> Result<String> 
             Language::English => "English",
         };
         format!(
-            "Write the prose in `title`, `description`, `evidence`, and `suggestion` in {language}. \
+            "Write the prose in `title`, `description`, and `evidence` in {language}. \
              Keep JSON keys, enum values, file paths, and code unchanged.\n\n{INSTRUCTIONS}\n{patch}"
         )
     } else {
@@ -105,7 +106,15 @@ pub(crate) struct Review {
 impl Review {
     // モデル応答のJSON解析とレビュー形式の検証
     pub(crate) fn parse(response: &str) -> Result<Self> {
-        parse_object(response, "review")
+        let review: Self = parse_object(response, "review")?;
+        ensure!(
+            review
+                .findings
+                .iter()
+                .all(|finding| !matches!(finding.suggestion, Some(Suggestion::Legacy(_)))),
+            "Invalid review JSON: suggestions must be code objects"
+        );
+        Ok(review)
     }
 
     // 集約後の現行行範囲に限った意味比較
@@ -226,7 +235,7 @@ pub(crate) struct ReviewArtifact {
     pub(crate) base: String,
     #[serde(deserialize_with = "commit_id")]
     pub(crate) head: String,
-    #[serde(deserialize_with = "review_object")]
+    #[serde(deserialize_with = "object")]
     pub(crate) review: Review,
     #[serde(
         default,
@@ -276,8 +285,31 @@ pub(crate) struct Finding {
     pub(crate) description: String,
     #[serde(deserialize_with = "non_blank")]
     pub(crate) evidence: String,
-    #[serde(deserialize_with = "non_blank")]
-    pub(crate) suggestion: String,
+    #[serde(
+        default,
+        deserialize_with = "present_suggestion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) suggestion: Option<Suggestion>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Suggestion {
+    Code(#[serde(deserialize_with = "object")] Replacement),
+    Legacy(#[serde(deserialize_with = "non_blank")] String),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Replacement {
+    pub(crate) code: String,
+    #[serde(
+        default,
+        deserialize_with = "positive_line",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) start_line: Option<NonZeroU64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -323,8 +355,8 @@ fn parse_object<T: de::DeserializeOwned>(input: &str, kind: &str) -> Result<T> {
         })
 }
 
-// 成果物内のレビューをJSONオブジェクトに限定した読み込み
-fn review_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Review, D::Error> {
+// 値をJSONオブジェクトに限定した読み込み
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     Object::deserialize(deserializer).map(|Object(value)| value)
 }
 
@@ -396,6 +428,13 @@ fn positive_line<'de, D: Deserializer<'de>>(
     NonZeroU64::deserialize(deserializer).map(Some)
 }
 
+// 未指定を許容し、明示的なnullは拒否
+fn present_suggestion<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Suggestion>, D::Error> {
+    Suggestion::deserialize(deserializer).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,7 +451,7 @@ mod tests {
             "title": "Cache lookups now write to billing.",
             "description": "The new cache-miss branch calls charge_account(). Callers that only need a read can now change the account balance.",
             "evidence": "The miss branch calls charge_account().",
-            "suggestion": "Move the call to the billing handler."
+            "suggestion": {"code": ""}
         }]})
     }
 
@@ -435,11 +474,14 @@ mod tests {
     // コミットID付きレビューのJSON往復確認
     #[test]
     fn round_trips_review_artifacts() {
+        let mut legacy = valid_review();
+        legacy["findings"][0]["suggestion"] = json!("Move the call to the billing handler.");
+        assert!(Review::parse(&legacy.to_string()).is_err());
         for len in [40, 64] {
             let mut input = json!({
                 "base": "a".repeat(len),
                 "head": "b".repeat(len),
-                "review": valid_review(),
+                "review": legacy,
             });
             let artifact = ReviewArtifact::parse(&input.to_string()).unwrap();
             assert!(artifact.thread_matches.is_empty());
@@ -601,7 +643,7 @@ mod tests {
         }
 
         // 必須テキスト項目が空白のみか欠落した場合の拒否確認
-        for field in ["file", "title", "description", "evidence", "suggestion"] {
+        for field in ["file", "title", "description", "evidence"] {
             let mut input = valid_review();
             input["findings"][0][field] = json!(" \t\n\u{2003}");
             assert!(
@@ -612,6 +654,65 @@ mod tests {
             assert!(
                 Review::parse(&input.to_string()).is_err(),
                 "accepted {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn round_trips_optional_code_suggestions() {
+        let mut input = valid_review();
+        for suggestion in [
+            json!({"code": ""}),
+            json!({"code": "    use_cached_value();"}),
+            json!({"code": "    if ready {\n\tprocess();\n    }", "start_line": 10}),
+        ] {
+            input["findings"][0]["suggestion"] = suggestion;
+            let review = Review::parse(&input.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(review).unwrap(), input);
+        }
+        input["findings"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("suggestion");
+        let review = Review::parse(&input.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(review).unwrap(), input);
+    }
+
+    #[test]
+    fn rejects_malformed_suggestions_in_reviews_and_artifacts() {
+        let mut input = valid_review();
+        let finding = input["findings"][0].as_object_mut().unwrap();
+        finding.remove("suggestion");
+        let finding = serde_json::to_string(finding).unwrap();
+        let finding = finding.strip_suffix('}').unwrap();
+        for invalid in [
+            "null",
+            r#""""#,
+            r#"" \t""#,
+            "true",
+            "{}",
+            r#"["code"]"#,
+            r#"["code", 10]"#,
+            r#"{"code":null}"#,
+            r#"{"code":["text"]}"#,
+            r#"{"code":"text","start_line":null}"#,
+            r#"{"code":"text","start_line":0}"#,
+            r#"{"code":"text","start_line":-1}"#,
+            r#"{"code":"text","start_line":1.5}"#,
+            r#"{"code":"text","start_line":"10"}"#,
+            r#"{"code":"text","unknown":true}"#,
+            r#"{"code":"text","code":"other"}"#,
+        ] {
+            let review = format!(r#"{{"findings":[{finding},"suggestion":{invalid}}}]}}"#);
+            let artifact = format!(
+                r#"{{"base":"{}","head":"{}","review":{review}}}"#,
+                "a".repeat(40),
+                "b".repeat(40)
+            );
+            assert!(Review::parse(&review).is_err(), "accepted {invalid}");
+            assert!(
+                ReviewArtifact::parse(&artifact).is_err(),
+                "accepted {invalid}"
             );
         }
     }
@@ -682,7 +783,7 @@ mod tests {
             assert_eq!(
                 prompt(patch, Some(language)).unwrap(),
                 format!(
-                    "Write the prose in `title`, `description`, `evidence`, and `suggestion` in {name}. \
+                    "Write the prose in `title`, `description`, and `evidence` in {name}. \
                      Keep JSON keys, enum values, file paths, and code unchanged.\n\n{unchanged}"
                 )
             );
@@ -721,7 +822,7 @@ mod tests {
         other_issue["title"] = json!("Cache misses are logged twice.");
         other_issue["description"] = json!("A miss is counted twice in the logs.");
         other_issue["evidence"] = json!("The miss branch calls log_miss() twice.");
-        other_issue["suggestion"] = json!("Remove the redundant call.");
+        other_issue["suggestion"] = json!({"code": "    log_miss();", "start_line": 11});
         let mut other_line = same_issue.clone();
         other_line["line"] = json!(15);
         input["findings"] = json!([other_file, same_issue, other_issue, other_line]);

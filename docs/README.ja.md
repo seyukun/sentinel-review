@@ -103,7 +103,9 @@ jobs:
 
 投稿前に PR が開いており、base と head のコミットがレビュー時点と一致することを確認します。PR 差分の変更後側に位置を確認できた指摘は、最大 50 件まで **Files changed** のインラインコメントにします。残りの指摘はレビュー本文に載せます。指摘がない場合や、PR がレビュー時点から更新された場合は投稿しません。
 
-指摘の先頭に `Other | Low` のような分類と重大度の色付きバッジを表示します。分類は Bug、Security、Performance、Design、Maintainability、Readability、Test、Style、Other の 9 種類です。最初の段落は問題を伝える短い太字の一文で、次の段落は原因と影響を差分の根拠とともに説明します。**Suggestion:** は独立した行に置き、その下に具体的なコードの修正案を示します。レビューの冒頭にはインラインと本文それぞれの指摘件数を表示します。ファイル名と行番号は、GitHub が表示するインラインコメントでは繰り返さず、本文に載せる指摘に添えます。
+指摘の先頭に `Other | Low` のような分類と重大度の色付きバッジを表示します。分類は Bug、Security、Performance、Design、Maintainability、Readability、Test、Style、Other の 9 種類です。最初の段落は問題を伝える短い太字の一文で、次の段落は原因と影響を差分の根拠とともに説明します。レビューの冒頭にはインラインと本文それぞれの指摘件数を表示します。ファイル名と行番号は、GitHub が表示するインラインコメントでは繰り返さず、本文に載せる指摘に添えます。
+
+インラインの **Suggestion:** が変更後側の同じ差分ハンク内にある連続した行（1 行以上）を置き換える場合、コードを確認して GitHub の **Commit suggestion** から PR ブランチに直接適用できます。そのブランチを編集する権限が必要ですが、Sentinel の追加設定は不要です。修正案は自動では適用されません。既存コメントでは、修正案の対象がコメントの行範囲と完全に一致する必要があります。レビュー本文に載る場合や、直接適用できる形式にできない場合は、安全に表示できる修正案のみ通常のコードブロックで示します。適用ボタンは付きません。
 
 `title` と `description` の書き方は、同梱した [i-have-adhd の `SKILL.md` 原文](../vendor/i-have-adhd/SKILL.md)をモデルに渡して参照させます。[配布元のコミット `723af7d`](https://github.com/ayghri/i-have-adhd/blob/723af7d9afaf43eb871dbcce6129e2bf80de90d5/skills/i-have-adhd/SKILL.md)の本文を使用するため、ランナーにスキルを別途インストールする必要はありません。
 
@@ -176,7 +178,7 @@ export LLM_MODEL_ID=team/reviewer
 sentinel review --base main --language ja --llm-max-input-tokens 1M --llm-max-output-tokens 128K
 ```
 
-`--language ja`、`--language en`、または環境変数 `SENTINEL_LANGUAGE` で言語を指定できます。対象は指摘の見出し・説明・根拠・修正案です。JSON のキー、分類・重大度ラベル、ファイルパスは既存の形式を使います。
+`--language ja`、`--language en`、または環境変数 `SENTINEL_LANGUAGE` で言語を指定できます。対象は指摘の見出し・説明・根拠です。修正案のコード、JSON のキー、分類・重大度ラベル、ファイルパスは翻訳しません。
 
 OpenCode ネイティブ設定を使う場合は、`--model` と、必要に応じて `--providers` や `SENTINEL_PROVIDER_API_KEY` を指定します。API モード用のフラグと環境変数は指定しませんが、`LLM_AGENT_CONCURRENT` は指定できます。
 

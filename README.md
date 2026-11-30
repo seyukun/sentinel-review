@@ -103,7 +103,9 @@ jobs:
 
 The publisher checks that the PR is open and that its base and head commits still match the review. Up to 50 findings on head-side lines in the PR diff become inline comments in **Files changed**. Remaining findings go in the review body. Empty or out-of-date results do not create a review.
 
-Each finding starts with a color badge for its category and severity, such as `Other | Low`. Categories are Bug, Security, Performance, Design, Maintainability, Readability, Test, Style, and Other. A short, bold sentence names the problem. A second paragraph explains the cause and impact with evidence from the patch. **Suggestion:** sits on its own line above a proposed code change. The review overview shows how many findings are inline and how many are in the summary. Only findings in the summary repeat the file and line, since GitHub shows the location for inline comments.
+Each finding starts with a color badge for its category and severity, such as `Other | Low`. Categories are Bug, Security, Performance, Design, Maintainability, Readability, Test, Style, and Other. A short, bold sentence names the problem. A second paragraph explains the cause and impact with evidence from the patch. The review overview shows how many findings are inline and how many are in the summary. Only findings in the summary repeat the file and line, since GitHub shows the location for inline comments.
+
+When an inline **Suggestion:** replaces one or more contiguous lines in a single head-side diff hunk, review the code and use GitHub's **Commit suggestion** to apply it directly to the PR branch. You need permission to edit that branch; no extra Sentinel settings are needed. Sentinel does not apply changes automatically. A suggestion in an existing comment must match its exact line range. In the review summary or when a suggestion cannot be made apply-ready, Sentinel shows a regular code block without an apply button if the code is safe to display.
 
 Sentinel passes the original [i-have-adhd `SKILL.md`](vendor/i-have-adhd/SKILL.md) to the model as a writing reference for `title` and `description`. The bundled copy is from [upstream commit `723af7d`](https://github.com/ayghri/i-have-adhd/blob/723af7d9afaf43eb871dbcce6129e2bf80de90d5/skills/i-have-adhd/SKILL.md) and works without a separate installation on the runner.
 
@@ -176,7 +178,7 @@ export LLM_MODEL_ID=team/reviewer
 sentinel review --base main --language en --llm-max-input-tokens 1M --llm-max-output-tokens 128K
 ```
 
-Use `--language en` or `--language ja`, or set `SENTINEL_LANGUAGE`. This sets the language of the generated title, description, evidence, and suggestion. JSON keys, category and severity labels, and file paths keep their existing format.
+Use `--language en` or `--language ja`, or set `SENTINEL_LANGUAGE`. This sets the language of the generated title, description, and evidence. Suggested code, JSON keys, category and severity labels, and file paths are not translated.
 
 For native OpenCode settings, use `--model`, optional `--providers`, and `SENTINEL_PROVIDER_API_KEY` if needed. Leave the API-mode flags and variables unset; `LLM_AGENT_CONCURRENT` can still be set.
 

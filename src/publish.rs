@@ -19,7 +19,7 @@ use crate::{
         resolve_thread, review_threads, update_comment, valid_repository,
     },
     process::capture,
-    review::{Finding, ReviewArtifact, Severity},
+    review::{Finding, ReviewArtifact, Severity, Suggestion},
 };
 
 // 成果物、API応答、投稿本文の上限
@@ -27,6 +27,7 @@ const ARTIFACT_LIMIT: u64 = 2 * 1024 * 1024;
 const FILES_LIMIT: usize = 16 * 1024 * 1024;
 const BODY_LIMIT: usize = 60 * 1024;
 const INLINE_LIMIT: usize = 50;
+const SUGGESTION_FENCE: &str = "```suggestion";
 // shortcut: 更新と解決を各50件まで、超過時の分割実行
 const THREAD_MUTATION_LIMIT: usize = 50;
 const STALE_REVIEW: &str =
@@ -198,13 +199,20 @@ fn plan_matches<'a>(
         let Some(root) = thread.root().filter(|root| root.id == matched.comment_id) else {
             continue;
         };
+        let native_suggestion = native_suggestion_range(finding)
+            .is_some_and(|range| thread.right_range() == Some(range));
         if root.body != matched.original_body {
             ensure!(
-                matched.update && root.body == finding_body(finding, false),
+                matched.update && root.body == finding_body(finding, false, native_suggestion),
                 "A matched review comment changed; rerun the review to refresh thread matches before publishing."
             );
-        } else if matched.update && thread.editable() && updates.len() < THREAD_MUTATION_LIMIT {
-            let body = finding_body(finding, false);
+        } else if matched.update
+            && thread.editable()
+            && updates.len() < THREAD_MUTATION_LIMIT
+            // 対象範囲に合う修正案がなければ、適用可能な既存の提案を残す。
+            && (native_suggestion || !root.body.lines().any(|line| line == SUGGESTION_FENCE))
+        {
+            let body = finding_body(finding, false, native_suggestion);
             if root.body != body {
                 ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
                 updates.push((root.id.as_str(), body));
@@ -390,11 +398,27 @@ fn line_range(range: &str) -> Option<Range<u64>> {
     Some(start..start.checked_add(count)?)
 }
 
-// 昇順の差分行範囲でのhead側行番号の照合
-fn contains_line(ranges: &[Range<u64>], line: u64) -> bool {
+// 昇順の差分行範囲からhead側の行を含むハンクを特定
+fn line_hunk(ranges: &[Range<u64>], line: u64) -> Option<&Range<u64>> {
     ranges
         .get(ranges.partition_point(|range| range.end <= line))
-        .is_some_and(|range| range.contains(&line))
+        .filter(|range| range.contains(&line))
+}
+
+fn native_suggestion_range(finding: &Finding) -> Option<(NonZeroU64, NonZeroU64)> {
+    let Some(Suggestion::Code(replacement)) = &finding.suggestion else {
+        return None;
+    };
+    let end = finding.line?;
+    let start = replacement.start_line.unwrap_or(end);
+    (start <= end && !replacement.code.contains("```") && displayable_code(&replacement.code))
+        .then_some((start, end))
+}
+
+fn displayable_code(code: &str) -> bool {
+    !code
+        .chars()
+        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
 }
 
 // 単一のコメントレビューのAPI形式
@@ -412,6 +436,10 @@ struct InlineComment<'a> {
     body: String,
     line: NonZeroU64,
     side: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_line: Option<NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_side: Option<&'static str>,
 }
 
 // 行コメントと概要の振り分けおよびJSON化
@@ -449,12 +477,15 @@ fn build_payload(
     for &finding in findings {
         if let Some(line) = finding.line
             && let Some(Some(ranges)) = right_lines.get(finding.file.as_str())
-            && contains_line(ranges, line.get())
+            && let Some(hunk) = line_hunk(ranges, line.get())
         {
-            let body = finding_body(finding, false);
+            let proposal =
+                native_suggestion_range(finding).filter(|(start, _)| hunk.contains(&start.get()));
+            let body = finding_body(finding, false, proposal.is_some());
             // 投稿ジョブ再実行時の同一本文の再投稿防止
             if threads.iter().any(|thread| {
                 thread.overlaps(&finding.file, line)
+                    && proposal.is_none_or(|range| thread.right_range() == Some(range))
                     && thread
                         .root()
                         .is_some_and(|root| root.sentinel_owned() && root.body == body)
@@ -463,16 +494,21 @@ fn build_payload(
             }
             if submission.comments.len() < INLINE_LIMIT {
                 ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
+                let start_line = proposal
+                    .map(|(start, _)| start)
+                    .filter(|&start| start < line);
                 submission.comments.push(InlineComment {
                     path: &finding.file,
                     body,
                     line,
                     side: "RIGHT",
+                    start_line,
+                    start_side: start_line.map(|_| "RIGHT"),
                 });
                 continue;
             }
         }
-        let body = finding_body(finding, true);
+        let body = finding_body(finding, true, false);
         ensure!(
             submission.body.len() + 1 + body.len() <= BODY_LIMIT,
             "the review summary exceeds 60 KiB"
@@ -500,7 +536,7 @@ fn build_payload(
 }
 
 // 固定のHTMLブロックによる指摘本文と概要専用の位置情報
-fn finding_body(finding: &Finding, include_location: bool) -> String {
+fn finding_body(finding: &Finding, include_location: bool, native_suggestion: bool) -> String {
     let category = &finding.category;
     let (severity, color) = match finding.severity {
         Severity::Critical => ("Critical", "darkred"),
@@ -532,13 +568,39 @@ fn finding_body(finding: &Finding, include_location: bool) -> String {
         body,
         "</p>\n\n\
          <p><strong>{}</strong></p>\n\
-         <p>{}</p>\n\
-         <p><strong>Suggestion:</strong><br>{}</p>\n",
+         <p>{}</p>\n",
         escape_text(&finding.title),
         escape_text(&finding.description),
-        escape_text(&finding.suggestion),
     )
     .unwrap();
+    match &finding.suggestion {
+        Some(Suggestion::Legacy(text)) => writeln!(
+            body,
+            "<p><strong>Suggestion:</strong><br>{}</p>",
+            escape_text(text)
+        )
+        .unwrap(),
+        Some(Suggestion::Code(replacement)) if !include_location && native_suggestion => {
+            writeln!(
+                body,
+                "<p><strong>Suggestion:</strong></p>\n\n{SUGGESTION_FENCE}"
+            )
+            .unwrap();
+            if !replacement.code.is_empty() {
+                writeln!(body, "{}", replacement.code).unwrap();
+            }
+            body.push_str("```\n");
+        }
+        Some(Suggestion::Code(replacement))
+            if !replacement.code.is_empty() && displayable_code(&replacement.code) =>
+        {
+            body.push_str("<p><strong>Suggestion:</strong></p>\n\n");
+            for line in replacement.code.split('\n') {
+                writeln!(body, "    {line}").unwrap();
+            }
+        }
+        _ => {}
+    }
     body
 }
 
@@ -571,7 +633,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::review::{Category, Review, ThreadMatch};
+    use crate::review::{Category, Replacement, Review, ThreadMatch};
 
     // レビュー成果物のテストデータ
     fn artifact(findings: Vec<Finding>) -> ReviewArtifact {
@@ -598,9 +660,21 @@ mod tests {
             title: "Issue title".to_owned(),
             description: "Observed behavior".to_owned(),
             evidence: "Relevant code".to_owned(),
-            suggestion: "Suggested change".to_owned(),
+            suggestion: Some(Suggestion::Legacy("Suggested change".to_owned())),
         }
     }
+
+    fn code_finding(file: &str, line: Option<u64>, start: Option<u64>, code: &str) -> Finding {
+        let mut finding = finding(file, line);
+        finding.suggestion = Some(Suggestion::Code(Replacement {
+            code: code.to_owned(),
+            start_line: start.and_then(NonZeroU64::new),
+        }));
+        finding
+    }
+
+    const TWO_HUNKS: &str =
+        "@@ -1,3 +1,3 @@\n-old\n+new\n context\n context\n@@ -8 +8 @@\n-old\n+new";
 
     // PRファイル応答のテストデータ
     fn pull_file(filename: &str, patch: Option<&str>) -> PullFile {
@@ -631,6 +705,14 @@ mod tests {
                 "pullRequestReview": {"body": "## Sentinel Review\n"},
             }] },
         })
+    }
+
+    fn ranged_thread(body: &str, start: u64, end: u64) -> Value {
+        let mut live = thread(body);
+        live["startLine"] = json!(start);
+        live["startDiffSide"] = json!("RIGHT");
+        live["line"] = json!(end);
+        live
     }
 
     fn matched_artifact(body: &str, update: bool) -> ReviewArtifact {
@@ -671,7 +753,7 @@ mod tests {
         assert_eq!(payload["comments"].as_array().unwrap().len(), 1);
         assert_eq!(
             payload["comments"][0]["body"],
-            finding_body(&artifact.review.findings[1], false)
+            finding_body(&artifact.review.findings[1], false, false)
         );
     }
 
@@ -680,7 +762,7 @@ mod tests {
     fn edits_only_an_eligible_root_and_skips_an_applied_edit() {
         let old_body = format!("{SENTINEL_COMMENT_MARKER}\n\nThe original report");
         let artifact = matched_artifact(&old_body, true);
-        let desired = finding_body(&artifact.review.findings[0], false);
+        let desired = finding_body(&artifact.review.findings[0], false, false);
         let original = thread(&old_body);
         let threads = [ReviewThread::deserialize(&original).unwrap()];
         let plan = plan_matches(&artifact, &threads).unwrap();
@@ -774,7 +856,7 @@ mod tests {
     fn avoids_reposting_an_identical_owned_inline_comment() {
         let artifact = artifact(vec![finding("file", Some(1))]);
         let plan = plan_matches(&artifact, &[]).unwrap();
-        let body = finding_body(plan.new_findings[0], false);
+        let body = finding_body(plan.new_findings[0], false, false);
         let inline = [vec![pull_file("file", Some("@@ -1 +1 @@\n-old\n+new"))]];
         let owned = thread(&body);
         let mut resolved = owned.clone();
@@ -801,6 +883,178 @@ mod tests {
         }
     }
 
+    #[test]
+    fn serializes_native_suggestion_anchors_and_keeps_code_raw() {
+        let files = [vec![pull_file("file", Some(TWO_HUNKS))]];
+        for (start, code) in [
+            (None, r#"    let tag = "<&> @owner/repo #42 $x$ `a`";"#),
+            (Some(1), "\tif ready {\n\t\tprocess();\n\t}"),
+            (Some(3), ""),
+        ] {
+            let artifact = artifact(vec![code_finding("file", Some(3), start, code)]);
+            let payload: Value =
+                serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
+            let comment = &payload["comments"][0];
+            assert_eq!(comment["path"], "file");
+            assert_eq!(comment["line"], 3);
+            assert_eq!(comment["side"], "RIGHT");
+            if start == Some(1) {
+                assert_eq!(comment["start_line"], 1);
+                assert_eq!(comment["start_side"], "RIGHT");
+            } else {
+                assert!(comment.get("start_line").is_none());
+                assert!(comment.get("start_side").is_none());
+            }
+            let body = comment["body"].as_str().unwrap();
+            let (_, block) = body
+                .split_once("<p><strong>Suggestion:</strong></p>\n\n```suggestion\n")
+                .unwrap();
+            let contents = block.strip_suffix("```\n").unwrap();
+            if code.is_empty() {
+                assert_eq!(contents, "");
+            } else {
+                assert_eq!(contents.strip_suffix('\n'), Some(code));
+            }
+        }
+    }
+
+    #[test]
+    fn downgrades_unverified_ranges_without_moving_the_inline_anchor() {
+        for (patch, line, start, inline) in [
+            (Some(TWO_HUNKS), Some(8), Some(2), true),  // cross-hunk
+            (Some(TWO_HUNKS), Some(2), Some(3), true),  // reversed
+            (Some(TWO_HUNKS), Some(8), Some(7), true),  // start outside the diff
+            (Some(TWO_HUNKS), Some(5), Some(2), false), // end outside the diff
+            (Some(TWO_HUNKS), None, None, false),
+            (None, Some(3), Some(1), false),
+            (Some("@@ -1 +1,2 @@\n-old\n+new"), Some(1), None, false),
+        ] {
+            let artifact = artifact(vec![code_finding("file", line, start, "    use_value();")]);
+            let files = [vec![pull_file("file", patch)]];
+            let payload: Value =
+                serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
+            let comments = payload["comments"].as_array().unwrap();
+            let body = if inline {
+                let comment = &comments[0];
+                assert_eq!(comment["line"], json!(line));
+                assert_eq!(comment["side"], "RIGHT");
+                assert!(comment.get("start_line").is_none());
+                assert!(comment.get("start_side").is_none());
+                &comment["body"]
+            } else {
+                assert!(comments.is_empty());
+                &payload["body"]
+            }
+            .as_str()
+            .unwrap();
+            assert!(!body.contains(SUGGESTION_FENCE));
+            assert!(body.ends_with("\n\n        use_value();\n"));
+        }
+    }
+
+    #[test]
+    fn keeps_fence_like_code_literal_and_omits_control_characters() {
+        let artifact = artifact(vec![
+            code_finding(
+                "file",
+                Some(2),
+                Some(1),
+                "a\n```\n```suggestion\n<tag> @owner\n```",
+            ),
+            code_finding("file", Some(2), Some(1), "a\rb"),
+            code_finding("file", Some(2), Some(1), "a\0b"),
+        ]);
+        let inline = [vec![pull_file("file", Some(TWO_HUNKS))]];
+        for files in [inline.as_slice(), &[]] {
+            let payload: Value =
+                serde_json::from_slice(&new_payload(&artifact, files).unwrap()).unwrap();
+            let literal = "\n\n    a\n    ```\n    ```suggestion\n    <tag> @owner\n    ```\n";
+            let comments = payload["comments"].as_array().unwrap();
+            let summary = payload["body"].as_str().unwrap();
+            if files.is_empty() {
+                assert!(summary.contains(literal));
+            } else {
+                assert!(comments[0]["body"].as_str().unwrap().ends_with(literal));
+            }
+            for body in comments
+                .iter()
+                .map(|comment| {
+                    assert!(comment.get("start_line").is_none());
+                    comment["body"].as_str().unwrap()
+                })
+                .chain([summary])
+            {
+                assert!(!body.lines().any(|line| line == SUGGESTION_FENCE));
+                assert!(!body.contains(['\r', '\0']));
+            }
+        }
+    }
+
+    #[test]
+    fn updates_native_suggestions_only_on_exact_live_anchors() {
+        let old_body = format!("{SENTINEL_COMMENT_MARKER}\n\nThe original report");
+        let mut artifact = matched_artifact(&old_body, true);
+        let live = ranged_thread(&old_body, 1, 3);
+        for (start, end, native) in [(Some(1), 3, true), (None, 3, false), (Some(1), 2, false)] {
+            artifact.review.findings[0] =
+                code_finding("file", Some(end), start, "    use_value();");
+            let threads = [ReviewThread::deserialize(&live).unwrap()];
+            let plan = plan_matches(&artifact, &threads).unwrap();
+            assert!(plan.new_findings.is_empty());
+            let [("root", body)] = plan.updates.as_slice() else {
+                panic!("expected one comment update");
+            };
+            let expected = if native {
+                "\n\n```suggestion\n    use_value();\n```\n"
+            } else {
+                "\n\n        use_value();\n"
+            };
+            assert!(body.ends_with(expected));
+
+            let mut updated = live.clone();
+            updated["comments"]["nodes"][0]["body"] = json!(body);
+            let threads = [ReviewThread::deserialize(updated).unwrap()];
+            assert!(
+                plan_matches(&artifact, &threads)
+                    .unwrap()
+                    .updates
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_existing_native_suggestions_without_an_eligible_replacement() {
+        let old = code_finding("file", Some(3), Some(1), "old_fix();");
+        let old_body = finding_body(&old, false, true);
+        let mut artifact = matched_artifact(&old_body, true);
+        let threads = [ReviewThread::deserialize(ranged_thread(&old_body, 1, 3)).unwrap()];
+        let mut no_proposal = finding("file", Some(3));
+        no_proposal.suggestion = None;
+        for finding in [
+            no_proposal,
+            code_finding("file", Some(3), Some(1), "```"),
+            code_finding("file", Some(3), Some(2), "different_range();"),
+        ] {
+            artifact.review.findings[0] = finding;
+            let plan = plan_matches(&artifact, &threads).unwrap();
+            assert!(plan.new_findings.is_empty());
+            assert!(plan.updates.is_empty());
+        }
+    }
+
+    #[test]
+    fn deduplicates_native_bodies_only_on_the_same_range() {
+        let finding = code_finding("file", Some(3), Some(1), "use_value();");
+        let body = finding_body(&finding, false, true);
+        let files = [vec![pull_file("file", Some(TWO_HUNKS))]];
+        for (start, end, posts) in [(1, 3, false), (2, 3, true), (1, 4, true)] {
+            let threads = [ReviewThread::deserialize(ranged_thread(&body, start, end)).unwrap()];
+            let payload = build_payload("head", &[&finding], &files, &threads).unwrap();
+            assert_eq!(payload.is_some(), posts);
+        }
+    }
+
     // 改行形式、文脈、追加、削除と複数ハンクの位置照合
     #[test]
     fn maps_only_head_side_lines_across_hunks() {
@@ -822,16 +1076,16 @@ mod tests {
         let lines = file.right_lines().unwrap();
         assert_eq!(lines, vec![3..5, 8..9]);
         for line in [3, 4, 8] {
-            assert!(contains_line(&lines, line));
+            assert!(line_hunk(&lines, line).is_some());
         }
         for line in [0, 2, 5, 7, 9, u64::MAX] {
-            assert!(!contains_line(&lines, line));
+            assert!(line_hunk(&lines, line).is_none());
         }
 
         file.patch = Some("@@ -0,0 +1 @@\n+new".to_owned());
         file.additions = Some(1);
         file.deletions = Some(0);
-        assert!(contains_line(&file.right_lines().unwrap(), 1));
+        assert!(line_hunk(&file.right_lines().unwrap(), 1).is_some());
         file.patch = Some("@@ -1 +0,0 @@\n-old".to_owned());
         file.additions = Some(0);
         file.deletions = Some(1);
@@ -933,7 +1187,7 @@ mod tests {
         }
     }
 
-    // 改行、メンション、参照、画像、HTML、数式のリテラル化
+    // 旧成果物の本文に含まれるメンション、参照、HTML、数式のリテラル化
     #[test]
     fn payloads_pin_the_commit_and_keep_model_text_literal() {
         let path = "src/a\r\nb\"\\&<@owner>.rs";
@@ -944,8 +1198,9 @@ mod tests {
         finding.description =
             "![image](https://github.com/owner/repo/pull/1)\n<script>\n</details>\n\n::error::not a command"
                 .to_owned();
-        finding.suggestion = "$(echo hi)\n#42 '$x$'".to_owned();
+        finding.suggestion = Some(Suggestion::Legacy("$(echo hi)\n#42 '$x$'".to_owned()));
         let artifact = artifact(vec![finding]);
+        let artifact = ReviewArtifact::parse(&serde_json::to_string(&artifact).unwrap()).unwrap();
         let files = [vec![pull_file(path, Some("@@ -1 +1 @@\n-before\n+after"))]];
         let payload: Value =
             serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
@@ -999,7 +1254,7 @@ mod tests {
             (Severity::Info, "Info", "blue"),
         ] {
             finding.severity = severity;
-            assert!(finding_body(&finding, false).starts_with(&format!(
+            assert!(finding_body(&finding, false, false).starts_with(&format!(
                 "{SENTINEL_COMMENT_MARKER}\n\n<p><img alt=\"Maintainability | {label}\" \
                  src=\"https://img.shields.io/badge/Maintainability-{label}-{color}\">"
             )));

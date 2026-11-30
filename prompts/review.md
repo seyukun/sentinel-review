@@ -36,19 +36,27 @@ Return exactly one raw JSON object, with no Markdown fences or extra text.
 Its only field is `findings`, an array of objects. Each finding has `category`
 (one of the exact lowercase codes above), `severity` (`critical`, `high`,
 `medium`, `low`, or `info`), and the non-blank strings `file`, `title`,
-`description`, `evidence`, and `suggestion`. Use the unquoted repository-relative
-path for `file`, without the Git diff's `a/` or `b/` prefix. Decode Git's
-escaped path names, including octal escapes for UTF-8 bytes.
+`description`, and `evidence`. Use the unquoted repository-relative path for
+`file`, without the Git diff's `a/` or `b/` prefix. Decode Git's escaped path
+names, including octal escapes for UTF-8 bytes.
 
-Write for the PR author in plain text. The publisher handles the formatting.
+Write the prose fields in plain text. The publisher handles the formatting.
 
 - `title`: Name the issue in one sentence.
 - `description`: Explain what triggers the issue, what in the changed code
   causes it, and its impact. Include the patch evidence the reader needs.
 - `evidence`: Cite the specific code or behavior for machine context. This field
   is not displayed.
-- `suggestion`: Name a specific local code change in plain text. Omit labels,
-  Markdown, and apply-ready patches.
+- `suggestion` (optional): Provide an object with `code`, the complete raw
+  replacement for one contiguous range in a single head-side diff hunk. Keep
+  indentation and join the replacement lines with `\n`. Do not include diff
+  markers, Markdown fences, or prose. Use `"code": ""` to delete the range. Do
+  not propose a replacement identical to the original lines.
+  Set `line` to the last line being replaced. Include `start_line` as a positive,
+  1-based head file line number only when replacing multiple lines. Omit
+  `suggestion` if uncertain, if any replaced line is outside the supplied diff,
+  or if the fix requires separate edits. Omit optional fields rather than using
+  `null`.
 
 Choose severity by impact, not by category: `critical` for likely data loss,
 security compromise, or a widespread outage; `high` for a serious failure
@@ -64,14 +72,14 @@ Example response shape (illustrative only):
     {
       "findings": [
         {
-          "category": "design",
+          "category": "bug",
           "severity": "medium",
-          "file": "src/cache.rs",
-          "line": 12,
-          "title": "Cache lookups now charge accounts.",
-          "description": "The new cache-miss branch calls charge_account(). A miss now changes the account balance even for callers that only need to read the cache.",
-          "evidence": "charge_account() in the new cache-miss branch.",
-          "suggestion": "Move the charge_account() call from the cache-miss branch to the billing handler."
+          "file": "src/average.rs",
+          "line": 13,
+          "title": "A list with one item reports zero instead of its value.",
+          "description": "The new len() <= 1 check returns zero before calculating the average. A list containing only 8 reports 0 instead of 8.",
+          "evidence": "The new branch returns 0 when values.len() <= 1.",
+          "suggestion": {"code": "    if values.is_empty() {\n        return 0;\n    }", "start_line": 11}
         }
       ]
     }
