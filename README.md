@@ -103,13 +103,13 @@ jobs:
 
 The publisher checks that the PR is open and that its base and head commits still match the review. Up to 50 findings on head-side lines in the PR diff become inline comments in **Files changed**. Remaining findings go in the review body. Empty or out-of-date results do not create a review.
 
-Each finding starts with a color badge for its category and severity, such as `Other | Low`. Categories are Bug, Security, Performance, Design, Maintainability, Readability, Test, Style, and Other. A short, bold sentence names the problem. A second paragraph explains the cause and impact with evidence from the patch. The review overview shows how many findings are inline and how many are in the summary. Only findings in the summary repeat the file and line, since GitHub shows the location for inline comments.
+Each finding shows a color badge for its category and severity (such as `Other | Low`), a short level-one heading naming the problem, and a description of the cause and impact with evidence from the patch. When a fix is suggested, **Suggestion:** comes last. Categories are Bug, Security, Performance, Design, Maintainability, Readability, Test, Style, and Other. The review overview shows how many findings are inline and how many are in the summary. Only findings in the summary repeat the file and line, since GitHub shows the location for inline comments.
 
 When an inline **Suggestion:** replaces one or more contiguous lines in a single head-side diff hunk, review the code and use GitHub's **Commit suggestion** to apply it directly to the PR branch. You need permission to edit that branch; no extra Sentinel settings are needed. Sentinel does not apply changes automatically. A suggestion in an existing comment must match its exact line range. In the review summary or when a suggestion cannot be made apply-ready, Sentinel shows a regular code block without an apply button if the code is safe to display.
 
 Sentinel passes the original [i-have-adhd `SKILL.md`](vendor/i-have-adhd/SKILL.md) to the model as a writing reference for `title` and `description`. The bundled copy is from [upstream commit `723af7d`](https://github.com/ayghri/i-have-adhd/blob/723af7d9afaf43eb871dbcce6129e2bf80de90d5/skills/i-have-adhd/SKILL.md) and works without a separate installation on the runner.
 
-[Ponytail Review](vendor/ponytail/skills/ponytail-review/SKILL.md) guides which findings to report from the diff, and [Ponytail](vendor/ponytail/skills/ponytail/SKILL.md) guides the smallest safe fix. Sentinel bundles both originals from [Ponytail v5.1.0 (`9cc65d0`)](https://github.com/DietrichGebert/ponytail/tree/9cc65d03aa2da1db7121b912d03596409ee340b8). The output follows Sentinel's JSON format and the selected `language`.
+[Ponytail Review](vendor/ponytail/skills/ponytail-review/SKILL.md) guides which findings to report from the diff, and [Ponytail](vendor/ponytail/skills/ponytail/SKILL.md) guides the smallest safe fix. Sentinel bundles both originals from [Ponytail v5.1.0 (`9cc65d0`)](https://github.com/DietrichGebert/ponytail/tree/9cc65d03aa2da1db7121b912d03596409ee340b8). The finding text follows the selected `language`.
 
 Sentinel first reviews the diff without existing comments. It then makes one additional model call if a finding's line falls within a non-outdated inline thread's range on the same file and on the head side of the diff. Only the same issue counts as a match. A reworded repeat is skipped. If the new finding adds a useful correction, the publisher can edit an open Sentinel comment with no replies. A matching resolved thread still suppresses a repeat. Different or uncertain findings are kept. If comparison fails or exceeds its input limits, Sentinel warns and keeps the findings.
 
@@ -147,7 +147,7 @@ When the diff touches multiple folders, Sentinel asks the model once to group th
 
 Sentinel checks that the plan covers every changed folder exactly once. If planning fails, each changed folder becomes its own group. Sentinel splits groups larger than 24 KiB into whole-file batches, with a fixed target of 24 KiB of patch text per session. The batches cover the entire diff without mixing roles or truncating files. A single file whose patch exceeds 24 KiB is reviewed alone and may still exceed the provider's limit.
 
-Each session runs in its own OpenCode process with only its assigned patch. `LLM_AGENT_CONCURRENT` controls how many sessions run at once: the default `1` runs them in sequence, and `2` runs up to two at a time. If the diff cannot be split safely or a review session fails, Sentinel reports an error.
+Each independent OpenCode review session receives only its assigned patch. `LLM_AGENT_CONCURRENT` controls how many sessions run at once: the default `1` runs them in sequence, and `2` runs up to two at a time. If the diff cannot be split safely or a review session fails, Sentinel reports an error.
 
 The review action exposes `review-file` for the findings and their proposed matches, and `review-json` for the fresh findings before publication. The publish job uses the current threads to decide what to post, edit, or resolve.
 
@@ -182,15 +182,16 @@ Use `--language en` or `--language ja`, or set `SENTINEL_LANGUAGE`. This sets th
 
 For native OpenCode settings, use `--model`, optional `--providers`, and `SENTINEL_PROVIDER_API_KEY` if needed. Leave the API-mode flags and variables unset; `LLM_AGENT_CONCURRENT` can still be set.
 
-Sentinel reviews committed changes from the merge base to the head. JSON goes to stdout; an empty diff returns `{"findings":[]}` without starting OpenCode. Run and validation errors go to stderr and produce a nonzero exit code. Finding severity does not affect the exit code. OpenCode event streams that reach 1 MiB are rejected. In parallel mode, combined assistant responses must not exceed 1 MiB.
+Sentinel reviews committed changes from the merge base to the head. JSON goes to stdout; an empty diff returns `{"findings":[]}` without starting OpenCode. Run and validation errors go to stderr and produce a nonzero exit code. Finding severity does not affect the exit code.
 
 ### Implementation
 
 1. Resolve both refs to commits and collect a bounded Git patch. Return an empty review without starting OpenCode when there is no diff.
-2. Group changed folders by role and split large groups at file boundaries. Send the review instructions and the assigned patch on stdin to `opencode run --standalone`. Each session uses a temporary workspace with project discovery and agent tools disabled.
-3. Validate and combine the results in Rust. Report execution or validation failures on stderr with a nonzero exit code.
+2. Group changed folders by role and split large groups at file boundaries. Give each independent review session its instructions and assigned patch in a temporary workspace with project discovery disabled.
+3. The review agent submits its scope's findings through the local OpenCode tool `sentinel_submit_review`, which returns only a receipt. The submission uses typed fields for the label (category and severity), title, description, optional suggestion, and file, line, and evidence metadata. This is the agent's only tool; it has no shell, file, or GitHub tools.
+4. Validate and combine the submissions in Rust. The review artifact keeps the existing flat JSON representation of each finding. Report execution or validation failures on stderr with a nonzero exit code.
 
-The [OpenCode SDK](https://opencode.ai/docs/build/sdk/) and [HTTP client](https://opencode.ai/docs/build/client/) are TypeScript packages (`@opencode/sdk` and `@opencode/client`). Rust uses the [official CLI](https://opencode.ai/docs/cli/commands/#run) instead of hosting a server and managing its session API. Its JSONL stream describes run events, not the findings schema: Sentinel checks the outcome, extracts the assistant text, and validates it separately. The OpenCode version is pinned to that event contract.
+The model and API must support tool calls. Planning and thread comparison still use assistant text from the [OpenCode CLI](https://opencode.ai/docs/cli/commands/#run). Sentinel rejects event streams that reach 1 MiB and caps the combined review submissions across all scopes at 1 MiB.
 
 The local review validates each finding's shape and checks that its file was assigned to the session. The publish action checks its location against GitHub's PR diff. Cross-group review, repository-wide context, and merge gates are later milestones.
 

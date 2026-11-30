@@ -203,7 +203,11 @@ fn plan_matches<'a>(
             .is_some_and(|range| thread.right_range() == Some(range));
         if root.body != matched.original_body {
             ensure!(
-                matched.update && root.body == finding_body(finding, false, native_suggestion),
+                matched.update
+                    && matches_finding_body(
+                        &root.body,
+                        &finding_body(finding, false, native_suggestion),
+                    ),
                 "A matched review comment changed; rerun the review to refresh thread matches before publishing."
             );
         } else if matched.update
@@ -213,7 +217,7 @@ fn plan_matches<'a>(
             && (native_suggestion || !root.body.lines().any(|line| line == SUGGESTION_FENCE))
         {
             let body = finding_body(finding, false, native_suggestion);
-            if root.body != body {
+            if !matches_finding_body(&root.body, &body) {
                 ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
                 updates.push((root.id.as_str(), body));
             }
@@ -486,9 +490,9 @@ fn build_payload(
             if threads.iter().any(|thread| {
                 thread.overlaps(&finding.file, line)
                     && proposal.is_none_or(|range| thread.right_range() == Some(range))
-                    && thread
-                        .root()
-                        .is_some_and(|root| root.sentinel_owned() && root.body == body)
+                    && thread.root().is_some_and(|root| {
+                        root.sentinel_owned() && matches_finding_body(&root.body, &body)
+                    })
             }) {
                 continue;
             }
@@ -567,7 +571,7 @@ fn finding_body(finding: &Finding, include_location: bool, native_suggestion: bo
     write!(
         body,
         "</p>\n\n\
-         <p><strong>{}</strong></p>\n\
+         <h1>{}</h1>\n\
          <p>{}</p>\n",
         escape_text(&finding.title),
         escape_text(&finding.description),
@@ -602,6 +606,21 @@ fn finding_body(finding: &Finding, include_location: bool, native_suggestion: bo
         _ => {}
     }
     body
+}
+
+// 旧形式の見出しタグだけを許容し、修正案を含む残りの本文は完全一致で比較する。
+fn matches_finding_body(existing: &str, rendered: &str) -> bool {
+    if existing == rendered {
+        return true;
+    }
+    let Some((prefix, heading)) = rendered.split_once("\n\n<h1>") else {
+        return false;
+    };
+    existing
+        .strip_prefix(prefix)
+        .and_then(|legacy| legacy.strip_prefix("\n\n<p><strong>"))
+        .and_then(|legacy| legacy.split_once("</strong></p>\n"))
+        .is_some_and(|parts| heading.split_once("</h1>\n") == Some(parts))
 }
 
 // HTMLテキストのエスケープと要素境界によるメンション・参照・数式の無効化
@@ -727,6 +746,14 @@ mod tests {
         artifact
     }
 
+    fn with_legacy_title(body: &str) -> String {
+        body.replacen(
+            "\n<h1>Issue title</h1>\n",
+            "\n<p><strong>Issue title</strong></p>\n",
+            1,
+        )
+    }
+
     // 比較済み指摘の除外と同じ行の別指摘の保持
     #[test]
     fn does_not_repost_a_match_or_hide_a_distinct_issue() {
@@ -763,6 +790,7 @@ mod tests {
         let old_body = format!("{SENTINEL_COMMENT_MARKER}\n\nThe original report");
         let artifact = matched_artifact(&old_body, true);
         let desired = finding_body(&artifact.review.findings[0], false, false);
+        let legacy_desired = with_legacy_title(&desired);
         let original = thread(&old_body);
         let threads = [ReviewThread::deserialize(&original).unwrap()];
         let plan = plan_matches(&artifact, &threads).unwrap();
@@ -776,20 +804,28 @@ mod tests {
         let mut foreign = original;
         foreign["comments"]["nodes"][0]["author"]["__typename"] = json!("User");
         foreign["comments"]["nodes"][0]["viewerDidAuthor"] = json!(false);
-        for data in [resolved, replied, foreign, thread(&desired)] {
+        for data in [
+            resolved,
+            replied,
+            foreign,
+            thread(&desired),
+            thread(&legacy_desired),
+        ] {
             let threads = [ReviewThread::deserialize(&data).unwrap()];
             let plan = plan_matches(&artifact, &threads).unwrap();
             assert!(plan.new_findings.is_empty());
             assert!(plan.updates.is_empty());
         }
-        let already_current = matched_artifact(&desired, true);
-        let threads = [ReviewThread::deserialize(thread(&desired)).unwrap()];
-        assert!(
-            plan_matches(&already_current, &threads)
-                .unwrap()
-                .updates
-                .is_empty()
-        );
+        for body in [&desired, &legacy_desired] {
+            let already_current = matched_artifact(body, true);
+            let threads = [ReviewThread::deserialize(thread(body)).unwrap()];
+            assert!(
+                plan_matches(&already_current, &threads)
+                    .unwrap()
+                    .updates
+                    .is_empty()
+            );
+        }
     }
 
     // 比較後の本文変更と古い位置の区別
@@ -870,6 +906,7 @@ mod tests {
         other_line["line"] = json!(2);
         for (data, files, posts) in [
             (owned.clone(), inline.as_slice(), false),
+            (thread(&with_legacy_title(&body)), inline.as_slice(), false),
             (resolved, inline.as_slice(), false),
             (replied, inline.as_slice(), false),
             (foreign, inline.as_slice(), true),
@@ -906,9 +943,10 @@ mod tests {
                 assert!(comment.get("start_side").is_none());
             }
             let body = comment["body"].as_str().unwrap();
-            let (_, block) = body
+            let (text, block) = body
                 .split_once("<p><strong>Suggestion:</strong></p>\n\n```suggestion\n")
                 .unwrap();
+            assert!(text.ends_with("<h1>Issue title</h1>\n<p>Observed behavior</p>\n"));
             let contents = block.strip_suffix("```\n").unwrap();
             if code.is_empty() {
                 assert_eq!(contents, "");
@@ -1045,11 +1083,19 @@ mod tests {
 
     #[test]
     fn deduplicates_native_bodies_only_on_the_same_range() {
-        let finding = code_finding("file", Some(3), Some(1), "use_value();");
+        let finding = code_finding("file", Some(3), Some(1), "<h1>Heading</h1>");
         let body = finding_body(&finding, false, true);
+        let legacy = with_legacy_title(&body);
+        let changed = legacy.replace("<h1>Heading</h1>", "<p><strong>Heading</strong></p>");
         let files = [vec![pull_file("file", Some(TWO_HUNKS))]];
-        for (start, end, posts) in [(1, 3, false), (2, 3, true), (1, 4, true)] {
-            let threads = [ReviewThread::deserialize(ranged_thread(&body, start, end)).unwrap()];
+        for (body, start, end, posts) in [
+            (&body, 1, 3, false),
+            (&legacy, 1, 3, false),
+            (&changed, 1, 3, true),
+            (&legacy, 2, 3, true),
+            (&body, 1, 4, true),
+        ] {
+            let threads = [ReviewThread::deserialize(ranged_thread(body, start, end)).unwrap()];
             let payload = build_payload("head", &[&finding], &files, &threads).unwrap();
             assert_eq!(payload.is_some(), posts);
         }
@@ -1158,7 +1204,7 @@ mod tests {
                 "<!-- sentinel-review:v1 -->\n\n",
                 "<p><img alt=\"Bug | High\" ",
                 "src=\"https://img.shields.io/badge/Bug-High-red\"></p>\n\n",
-                "<p><strong>Issue title</strong></p>\n",
+                "<h1>Issue title</h1>\n",
                 "<p>Observed behavior</p>\n",
                 "<p><strong>Suggestion:</strong><br>Suggested change</p>\n",
             ),
@@ -1167,12 +1213,7 @@ mod tests {
         assert!(
             summary.starts_with("## Sentinel Review\n\nFindings: 9 · 1 inline · 8 in summary\n\n")
         );
-        assert_eq!(
-            summary
-                .matches("<p><strong>Issue title</strong></p>")
-                .count(),
-            8
-        );
+        assert_eq!(summary.matches("<h1>Issue title</h1>").count(), 8);
         for location in [
             "src/demo.rs:160",
             "src/demo.rs",
@@ -1194,7 +1235,7 @@ mod tests {
         let mut finding = finding(path, Some(1));
         finding.category = Category::Other;
         finding.severity = Severity::Low;
-        finding.title = "```\r# fake heading\r\n@someone".to_owned();
+        finding.title = "```\r# fake heading\r\n@someone & </h1>".to_owned();
         finding.description =
             "![image](https://github.com/owner/repo/pull/1)\n<script>\n</details>\n\n::error::not a command"
                 .to_owned();
@@ -1204,7 +1245,10 @@ mod tests {
         let files = [vec![pull_file(path, Some("@@ -1 +1 @@\n-before\n+after"))]];
         let payload: Value =
             serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
-        let title = "```<br><span>&#35;</span> fake heading<br><span>&#64;</span>someone";
+        let title = concat!(
+            "```<br><span>&#35;</span> fake heading<br><span>&#64;</span>someone",
+            " &amp; &lt;<span>&#47;</span>h1&gt;",
+        );
         let badge = concat!(
             "<img alt=\"Other | Low\" ",
             "src=\"https://img.shields.io/badge/Other-Low-green\">",
@@ -1224,7 +1268,7 @@ mod tests {
                 "body": "## Sentinel Review\n\nFindings: 1 · 1 inline · 0 in summary\n",
                 "comments": [{
                     "path": path, "line": 1, "side": "RIGHT",
-                    "body": format!("{SENTINEL_COMMENT_MARKER}\n\n<p>{badge}</p>\n\n<p><strong>{title}</strong></p>\n{text}")
+                    "body": format!("{SENTINEL_COMMENT_MARKER}\n\n<p>{badge}</p>\n\n<h1>{title}</h1>\n{text}")
                 }]
             })
         );
@@ -1236,7 +1280,7 @@ mod tests {
             format!(
                 "## Sentinel Review\n\nFindings: 1 · 0 inline · 1 in summary\n\n\
                  <p>{badge} · <code>src<span>&#47;</span>a<br>b\"\\&amp;&lt;\
-                 <span>&#64;</span>owner&gt;.rs:1</code></p>\n\n<p><strong>{title}</strong></p>\n{text}"
+                 <span>&#64;</span>owner&gt;.rs:1</code></p>\n\n<h1>{title}</h1>\n{text}"
             ),
         );
     }
@@ -1284,7 +1328,7 @@ mod tests {
             "Findings: {} · {INLINE_LIMIT} inline · 1 in summary",
             INLINE_LIMIT + 1
         )));
-        assert!(summary.contains(&format!("<p><strong>Finding {INLINE_LIMIT}</strong></p>")));
+        assert!(summary.contains(&format!("<h1>Finding {INLINE_LIMIT}</h1>")));
 
         artifact.review.findings[INLINE_LIMIT]
             .description

@@ -4,6 +4,7 @@ mod opencode;
 mod process;
 mod publish;
 mod review;
+mod review_tool;
 mod worker;
 
 use std::{
@@ -153,6 +154,8 @@ enum Command {
         #[arg(long, env = "SENTINEL_REVIEW_FILE", value_name = "PATH")]
         review_file: PathBuf,
     },
+    #[command(hide = true)]
+    ReviewTool,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -262,6 +265,7 @@ fn main() -> Result<()> {
             pr_number,
             review_file,
         } => publish::run(&repository, pr_number, &review_file),
+        Command::ReviewTool => review_tool::serve(),
     }
 }
 
@@ -276,7 +280,7 @@ fn run_review(
     artifact_path: Option<&Path>,
 ) -> Result<()> {
     let change = diff::committed_diff(&env::current_dir()?, base, head)?;
-    let run = |prompt: &str| opencode::run(prompt, &config, timeout);
+    let run = |prompt: &str| opencode::run(prompt, &config, timeout, opencode::Output::Text);
 
     // 差分のみの独立レビューの集約
     let review = worker::review_patch(&change.patch, concurrency, run, |patch, _, retry| {
@@ -284,12 +288,11 @@ fn run_review(
         if retry {
             prompt.insert_str(
                 0,
-                "Return exactly one raw review JSON object with no Markdown or extra text. \
-                 In JSON strings, escape double quotes as `\\\"`, backslashes as `\\\\`, \
-                 and newlines as `\\n`.\n\n",
+                "Call `sentinel_submit_review` once with all findings, even if there are none. \
+                 Do not write the report in chat.\n\n",
             );
         }
-        run(&prompt)
+        opencode::run(&prompt, &config, timeout, opencode::Output::Review)
     })?;
 
     // 全レビュー完了後のみの履歴比較

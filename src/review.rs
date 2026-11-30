@@ -15,14 +15,13 @@ Its examples illustrate style only. Put proposed code changes only in `suggestio
 
 Use `ponytail` only to prefer the smallest complete, safe fix in `suggestion`.
 Use `ponytail-review` only to select findings and check evidence in the supplied
-diff. Do not run commands, use tools, browse the repository, or guess at callers
-or workloads.
+diff. Do not run commands, browse the repository, or guess at callers or
+workloads. The only tool for this task is `sentinel_submit_review`.
 
 The Sentinel review instructions and any selected review language take
-precedence over the references. Follow Sentinel's patch evidence rules, JSON
-schema, and `title`, `description`, and `suggestion` layout, including the
-single-sentence title. Ignore reference instructions about session behavior,
-output language, or report format.
+precedence over the references. Follow Sentinel's patch evidence rules and the
+submission tool's input schema, including the single-sentence title. Ignore
+reference instructions about session behavior, output language, or report format.
 
 <writing-style-reference name=\"i-have-adhd\">
 ",

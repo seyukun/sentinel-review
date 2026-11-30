@@ -7,6 +7,7 @@ use std::{
     ffi::OsString,
     fs,
     num::NonZeroU32,
+    path::Path,
     time::Duration,
 };
 
@@ -16,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use subprocess::{Exec, Redirection};
 
-use crate::process::{capture, capture_with_summary};
+use crate::{
+    process::{capture, capture_with_summary},
+    review_tool,
+};
 
 // OpenCode実行時の制限と認証用環境変数
 const PROVIDERS_LIMIT: usize = 64 * 1024;
@@ -24,8 +28,30 @@ const REVIEW_LIMIT: usize = 1024 * 1024;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const PROVIDER_API_KEY_ENV: &str = "SENTINEL_PROVIDER_API_KEY";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    Text,
+    Review,
+}
+
+#[derive(Debug)]
+pub(crate) struct InvalidSubmission(pub(crate) &'static str);
+
+impl std::fmt::Display for InvalidSubmission {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidSubmission {}
+
 // 隔離環境でのOpenCode実行と応答取得
-pub(crate) fn run(prompt: &str, config: &Config, timeout: Duration) -> Result<String> {
+pub(crate) fn run(
+    prompt: &str,
+    config: &Config,
+    timeout: Duration,
+    output: Output,
+) -> Result<String> {
     // PATH内の絶対パスだけを対象とする実行ファイル探索
     let path = env::var_os("PATH").context("OpenCode requires a trusted PATH")?;
     let directories: Vec<_> = env::split_paths(&path)
@@ -115,8 +141,14 @@ pub(crate) fn run(prompt: &str, config: &Config, timeout: Duration) -> Result<St
     );
 
     // 隔離設定でのレビュー実行
+    let content = match output {
+        Output::Text => Cow::Borrowed(config.content.as_str()),
+        Output::Review => Cow::Owned(config.with_submission_tool(
+            &env::current_exe().context("could not locate the Sentinel submission tool")?,
+        )?),
+    };
     let mut exec = command()
-        .env("OPENCODE_CONFIG_CONTENT", &config.content)
+        .env("OPENCODE_CONFIG_CONTENT", &*content)
         .args([
             "run",
             "--standalone",
@@ -134,14 +166,14 @@ pub(crate) fn run(prompt: &str, config: &Config, timeout: Duration) -> Result<St
         exec = exec.env(PROVIDER_API_KEY_ENV, key);
     }
     // 異常時のCLI停止によるスタンドアロンサーバーのstdioリース解放
-    capture_review(exec, timeout)
+    capture_review(exec, timeout, output)
 }
 
-fn capture_review(exec: Exec, timeout: Duration) -> Result<String> {
+fn capture_review(exec: Exec, timeout: Duration, output: Output) -> Result<String> {
     let stdout = capture_with_summary(exec, "OpenCode review", timeout, REVIEW_LIMIT, |stdout| {
         Some(summarize_events(stdout))
     })?;
-    parse_events(&stdout)
+    parse_output(&stdout, output)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -291,6 +323,37 @@ impl Config {
         })
     }
 
+    fn with_submission_tool(&self, executable: &Path) -> Result<String> {
+        let command = executable
+            .to_str()
+            .filter(|path| !path.contains("{env:") && !path.contains("{file:"))
+            .filter(|_| executable.is_absolute())
+            .context("the Sentinel submission tool requires an absolute UTF-8 executable path")?;
+        let mut config: Value = serde_json::from_str(&self.content)
+            .map_err(|_| anyhow!("invalid generated OpenCode configuration"))?;
+        config["mcp"]["servers"][review_tool::SERVER] = json!({
+            "type": "local",
+            "command": [command, "review-tool"],
+            "protocol": "legacy",
+            "codemode": false,
+            "environment": { PROVIDER_API_KEY_ENV: "" },
+        });
+        // ツール呼び出しと短い完了応答に加え、入力の訂正を一度許す。
+        config["agents"]["sentinel"]["steps"] = json!(3);
+        config["agents"]["sentinel"]["permissions"]
+            .as_array_mut()
+            .expect("generated Sentinel agent permissions")
+            .push(json!({ "action": review_tool::NAME, "resource": "*", "effect": "allow" }));
+        config["policies"]
+            .as_array_mut()
+            .expect("generated Sentinel policies")
+            .extend([
+                json!({ "action": "mcp.use", "resource": review_tool::SERVER, "effect": "allow" }),
+                json!({ "action": "tool.use", "resource": format!("{}:*", review_tool::NAME), "effect": "allow" }),
+            ]);
+        Ok(config.to_string())
+    }
+
     // 実行用の隔離設定の生成
     fn isolated(model: &str, providers: &str, has_api_key: bool) -> Result<String> {
         ensure!(
@@ -418,6 +481,14 @@ enum PartContent {
     StepStart,
     Text { text: String },
     StepFinish { reason: String },
+    Tool { tool: String, state: ToolState },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum ToolState {
+    Completed { input: Value },
+    Error,
 }
 
 // OpenCode v2.4.2 の再試行通知には part がない
@@ -440,7 +511,8 @@ enum RetryEvent {
 
 // 改行まで取得したイベントから種類と許可済みのエラー分類だけを集計する
 fn summarize_events(stdout: &[u8]) -> String {
-    let (mut starts, mut texts, mut finishes, mut retries, mut errors) = (0, 0, 0, 0, 0);
+    let (mut starts, mut texts, mut finishes, mut tools, mut retries, mut errors) =
+        (0, 0, 0, 0, 0, 0);
     let mut last_error_class = "none";
     for line in stdout.split_inclusive(|&byte| byte == b'\n') {
         if !line.ends_with(b"\n") {
@@ -454,6 +526,7 @@ fn summarize_events(stdout: &[u8]) -> String {
             Some("step_start") => starts += 1,
             Some("text") => texts += 1,
             Some("step_finish") => finishes += 1,
+            Some("tool_use") => tools += 1,
             Some("retry" | "error") => {
                 if kind == Some("retry") {
                     retries += 1;
@@ -480,17 +553,20 @@ fn summarize_events(stdout: &[u8]) -> String {
     }
     format!(
         "OpenCode stdout events: step_start={starts}, text={texts}, step_finish={finishes}, \
-         retry={retries}, error={errors}; last retry/error class={last_error_class}"
+         tool_use={tools}, retry={retries}, error={errors}; last retry/error class={last_error_class}"
     )
 }
 
-// 単一の完了済み応答からのテキスト抽出
-fn parse_events(stdout: &[u8]) -> Result<String> {
+// 完了済みの応答または提出ツールの引数だけを採用する
+fn parse_output(stdout: &[u8], mode: Output) -> Result<String> {
     let output =
         std::str::from_utf8(stdout).map_err(|_| anyhow!("OpenCode output is not UTF-8"))?;
     let mut turn = None;
     let mut retired_messages = HashSet::new();
-    let mut finished = false;
+    let mut completed_tool_steps = HashSet::new();
+    let mut finish = None;
+    let mut tool_seen = false;
+    let mut submissions = Vec::<(String, Value)>::new();
     let mut last_retry = 0;
     let mut retry_needs_fresh_message = None;
     let mut text = String::new();
@@ -501,7 +577,7 @@ fn parse_events(stdout: &[u8]) -> Result<String> {
     for (index, line) in output.lines().enumerate() {
         let event_error = |kind: &str, reason: &'static str| {
             let kind = match kind {
-                "retry" | "step_start" | "text" | "step_finish" => kind,
+                "retry" | "step_start" | "text" | "step_finish" | "tool_use" => kind,
                 _ => "unknown",
             };
             anyhow!(
@@ -544,13 +620,17 @@ fn parse_events(stdout: &[u8]) -> Result<String> {
                     event_error("retry", "mismatched message ID")
                 );
                 ensure!(
-                    !finished && retry_needs_fresh_message != Some(true) && attempt > last_retry,
+                    finish.is_none()
+                        && retry_needs_fresh_message != Some(true)
+                        && attempt > last_retry,
                     event_error("retry", unexpected)
                 );
                 last_retry = attempt;
-                // 可視テキストが出た試行の再試行は別のメッセージで始まる
-                retry_needs_fresh_message = Some(!text.is_empty());
+                // 出力が始まった試行は別のメッセージで再試行される。
+                retry_needs_fresh_message = Some(!text.is_empty() || tool_seen);
                 text.clear();
+                tool_seen = false;
+                submissions.retain(|(id, _)| *id != message_id);
                 continue;
             }
         };
@@ -570,44 +650,106 @@ fn parse_events(stdout: &[u8]) -> Result<String> {
                 ("step_finish", PartContent::StepFinish { reason }) if reason == "error" => {
                     continue;
                 }
+                ("tool_use", PartContent::Tool { tool, .. })
+                    if mode == Output::Review && tool == review_tool::NAME =>
+                {
+                    continue;
+                }
                 _ => bail!(event_error(kind, "mismatched message ID")),
             }
         }
         let starts_after_retry = kind == "step_start" && retry_needs_fresh_message.is_some();
+        let starts_after_tool = kind == "step_start"
+            && mode == Output::Review
+            && (finish.as_deref() == Some("tool-calls")
+                || (finish.as_deref() == Some("stop") && tool_seen));
+        let completed_tool_step = completed_tool_steps.contains(&ids.1);
+        if completed_tool_step
+            && matches!(
+                (kind, &event.part.content),
+                ("text", PartContent::Text { .. })
+            )
+        {
+            continue;
+        }
         ensure!(
             turn.as_ref()
-                .is_none_or(|turn| turn.1 == ids.1 || starts_after_retry),
+                .is_none_or(|turn| turn.1 == ids.1 || starts_after_retry || starts_after_tool)
+                || (completed_tool_step && kind == "tool_use"),
             event_error(kind, "mismatched message ID")
         );
         let can_continue = turn.is_some() && retry_needs_fresh_message != Some(true);
         match (kind, event.part.content) {
-            ("step_start", PartContent::StepStart) if turn.is_none() || starts_after_retry => {
+            ("step_start", PartContent::StepStart)
+                if turn.is_none() || starts_after_retry || starts_after_tool =>
+            {
                 if let Some((_, previous_message)) = turn.take() {
                     ensure!(
-                        previous_message != ids.1,
+                        previous_message != ids.1 && !completed_tool_step,
                         event_error(kind, "duplicate step_start")
                     );
-                    retired_messages.insert(previous_message);
+                    if starts_after_tool {
+                        completed_tool_steps.insert(previous_message);
+                        last_retry = 0;
+                        text.clear();
+                        tool_seen = false;
+                    } else {
+                        retired_messages.insert(previous_message);
+                    }
                 }
                 turn = Some(ids);
+                finish = None;
             }
             // step_finish後のテキスト補完への対応
             ("text", PartContent::Text { text: chunk }) if can_continue => text.push_str(&chunk),
-            ("step_finish", PartContent::StepFinish { reason }) if can_continue && !finished => {
+            ("tool_use", PartContent::Tool { tool, state })
+                if mode == Output::Review && (can_continue || completed_tool_step) =>
+            {
                 ensure!(
-                    reason == "stop",
+                    tool == review_tool::NAME,
+                    event_error(kind, "unexpected tool")
+                );
+                if !completed_tool_step {
+                    tool_seen = true;
+                    retry_needs_fresh_message = None;
+                }
+                if let ToolState::Completed { input } = state {
+                    submissions.push((ids.1, input));
+                }
+                continue;
+            }
+            ("step_finish", PartContent::StepFinish { reason })
+                if can_continue && finish.is_none() =>
+            {
+                ensure!(
+                    reason == "stop" || (mode == Output::Review && reason == "tool-calls"),
                     event_error(kind, "finish reason is not stop")
                 );
-                finished = true;
+                finish = Some(reason);
             }
             _ => bail!(event_error(kind, unexpected)),
         }
         retry_needs_fresh_message = None;
     }
 
-    // 完了通知と空でない応答の確認
+    if mode == Output::Review {
+        ensure!(
+            finish.as_deref() == Some("stop"),
+            "OpenCode did not finish the review"
+        );
+        let (_, input) = submissions.pop().ok_or(InvalidSubmission(
+            "OpenCode did not submit a review through the tool",
+        ))?;
+        ensure!(
+            submissions.is_empty(),
+            InvalidSubmission("OpenCode submitted the review more than once")
+        );
+        return review_tool::normalize(input)
+            .map_err(|_| InvalidSubmission("OpenCode submitted an invalid review").into());
+    }
+
     ensure!(
-        finished && !text.trim().is_empty(),
+        finish.as_deref() == Some("stop") && !text.trim().is_empty(),
         "OpenCode did not produce a completed text reply"
     );
     Ok(text)
@@ -1174,13 +1316,14 @@ mod tests {
                     .args(["-c", &script, "fixture", &output])
                     .stdin(Redirection::Null),
                 Duration::from_secs(1),
+                Output::Text,
             )
             .unwrap_err();
             assert_eq!(
                 format!("{error:#}"),
                 format!(
                     "OpenCode stdout events: step_start=1, text=1, step_finish=1, \
-                     retry=1, error=0; last retry/error class=provider.rate-limit: OpenCode review {cause}"
+                     tool_use=0, retry=1, error=0; last retry/error class=provider.rate-limit: OpenCode review {cause}"
                 )
             );
         }
@@ -1196,7 +1339,7 @@ mod tests {
         assert_eq!(
             summarize_events(output.as_bytes()),
             "OpenCode stdout events: step_start=0, text=0, step_finish=0, \
-             retry=1, error=1; last retry/error class=other"
+             tool_use=0, retry=1, error=1; last retry/error class=other"
         );
     }
 
@@ -1209,12 +1352,95 @@ mod tests {
             format!("{START}{TEXT}{STOP}{more}"),
         ] {
             assert_eq!(
-                parse_events(output.as_bytes()).unwrap(),
+                parse_output(output.as_bytes(), Output::Text).unwrap(),
                 "assistant text more"
             );
         }
         let output = format!("{START}{STOP}{TEXT}");
-        assert_eq!(parse_events(output.as_bytes()).unwrap(), "assistant text");
+        assert_eq!(
+            parse_output(output.as_bytes(), Output::Text).unwrap(),
+            "assistant text"
+        );
+    }
+
+    fn submission_event(input: Value) -> String {
+        format!(
+            "{}\n",
+            json!({
+                "type": "tool_use", "sessionID": "ses_1",
+                "part": {
+                    "type": "tool", "sessionID": "ses_1", "messageID": "msg_1",
+                    "tool": review_tool::NAME, "state": { "status": "completed", "input": input },
+                },
+            })
+        )
+    }
+
+    #[test]
+    fn takes_the_review_from_the_completed_tool_and_not_the_chat_text() {
+        let tool = submission_event(json!({"findings":[]}));
+        let finish = STOP.replace("\"stop\"", "\"tool-calls\"");
+        let followup = format!("{START}{TEXT}{STOP}").replace("msg_1", "msg_2");
+        for output in [
+            format!("{START}{tool}{finish}{followup}"),
+            format!("{START}{finish}{followup}{tool}"),
+        ] {
+            assert_eq!(
+                parse_output(output.as_bytes(), Output::Review).unwrap(),
+                r#"{"findings":[]}"#,
+            );
+            assert!(parse_output(output.as_bytes(), Output::Text).is_err());
+        }
+    }
+
+    #[test]
+    fn discards_tool_results_from_a_retried_attempt() {
+        let stale = submission_event(json!({"findings":[], "stale":true}));
+        let tool = submission_event(json!({"findings":[]})).replace("msg_1", "msg_2");
+        let finish = STOP.replace("\"stop\"", "\"tool-calls\"");
+        let failed = STOP.replace("\"stop\"", "\"error\"");
+        let start = START.replace("msg_1", "msg_2");
+        let done = finish.replace("msg_1", "msg_2");
+        let followup = format!("{START}{STOP}").replace("msg_1", "msg_3");
+        for output in [
+            format!("{START}{RETRY}{start}{stale}{failed}{tool}{done}{followup}"),
+            format!("{START}{stale}{stale}{RETRY}{start}{failed}{tool}{done}{followup}"),
+        ] {
+            assert_eq!(
+                parse_output(output.as_bytes(), Output::Review).unwrap(),
+                r#"{"findings":[]}"#,
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_foreign_and_incomplete_tool_submissions() {
+        let tool = submission_event(json!({"findings":[]}));
+        let bad_input = submission_event(json!({"findings":[], "private-field":true}));
+        let finish = STOP.replace("\"stop\"", "\"tool-calls\"");
+        let followup = format!("{START}{STOP}").replace("msg_1", "msg_2");
+        for output in [
+            format!("{START}{TEXT}{STOP}"),
+            format!("{START}{tool}{tool}{STOP}"),
+            format!("{START}{bad_input}{STOP}"),
+            format!(
+                "{START}{}{STOP}",
+                tool.replace(review_tool::NAME, "private-tool")
+            ),
+            format!("{START}{}{STOP}", tool.replace("msg_1", "private-id")),
+            format!(
+                "{START}{}{STOP}",
+                tool.replace("\"completed\"", "\"error\"")
+            ),
+            format!("{START}{tool}{finish}"),
+            format!(
+                "{START}{tool}{finish}{followup}{}",
+                tool.replace("msg_1", "msg_2")
+            ),
+        ] {
+            let error = parse_output(output.as_bytes(), Output::Review).unwrap_err();
+            assert!(!format!("{error:?}").contains("private-"));
+        }
     }
 
     // 同じメッセージでの再開と別メッセージでの再試行の両方で最終応答だけを取得する
@@ -1232,7 +1458,10 @@ mod tests {
             format!("{START}{partial}{interrupted}{fresh}"),
             format!("{START}{RETRY}{partial}{retry_again}{fresh}"),
         ] {
-            assert_eq!(parse_events(output.as_bytes()).unwrap(), "assistant text");
+            assert_eq!(
+                parse_output(output.as_bytes(), Output::Text).unwrap(),
+                "assistant text"
+            );
         }
     }
 
@@ -1250,7 +1479,7 @@ mod tests {
             format!("{START}{retry}{start}{text}{stop}{TEXT}{failed_finish}"),
         ] {
             assert_eq!(
-                parse_events(output.as_bytes()).unwrap(),
+                parse_output(output.as_bytes(), Output::Text).unwrap(),
                 r#"{"findings":[]}"#
             );
         }
@@ -1284,14 +1513,14 @@ mod tests {
             ),
         ] {
             let output = format!("{START}{RETRY}{start}{text}{event}{stop}");
-            let error = parse_events(output.as_bytes()).unwrap_err();
+            let error = parse_output(output.as_bytes(), Output::Text).unwrap_err();
             assert_eq!(
                 format!("{error:?}"),
                 format!("OpenCode review event at line 5 ({kind}): {reason}")
             );
         }
 
-        let error = parse_events(RETRY.as_bytes()).unwrap_err();
+        let error = parse_output(RETRY.as_bytes(), Output::Text).unwrap_err();
         assert_eq!(
             format!("{error:?}"),
             "OpenCode review event at line 1 (retry): retry before step_start"
@@ -1299,7 +1528,7 @@ mod tests {
 
         let unknown = r#"{"type":"private-event","error":{"message":"private-payload"}}"#;
         let output = format!("{START}{unknown}\n{TEXT}{STOP}");
-        let error = parse_events(output.as_bytes()).unwrap_err();
+        let error = parse_output(output.as_bytes(), Output::Text).unwrap_err();
         assert_eq!(
             format!("{error:?}"),
             "OpenCode review event at line 2 (unknown): unsupported or malformed event"
@@ -1344,7 +1573,7 @@ mod tests {
             format!("{START}{RETRY}{new_start}{new_retry}{START}{TEXT}{STOP}"),
             format!("{START}{RETRY}{TEXT}{fresh}"),
         ] {
-            let error = parse_events(output.as_bytes()).unwrap_err();
+            let error = parse_output(output.as_bytes(), Output::Text).unwrap_err();
             assert!(!format!("{error:?}").contains("private-marker"));
         }
     }
@@ -1352,7 +1581,7 @@ mod tests {
     // 不正または未完了のイベント列の拒否確認
     #[test]
     fn rejects_invalid_or_incomplete_event_streams() {
-        assert!(parse_events(b"\xff").is_err());
+        assert!(parse_output(b"\xff", Output::Text).is_err());
         for output in [
             format!("{START}{TEXT}"),
             format!("{START}{STOP}"),
@@ -1379,7 +1608,7 @@ mod tests {
             ),
             format!("{START}{TEXT}private-marker\n{STOP}"),
         ] {
-            let error = parse_events(output.as_bytes()).unwrap_err();
+            let error = parse_output(output.as_bytes(), Output::Text).unwrap_err();
             assert!(!format!("{error:?}").contains("private-marker"));
         }
 
@@ -1394,7 +1623,7 @@ mod tests {
         ] {
             let event = json!({"type": kind, "error": {"message": "private-marker"}});
             let output = format!("{START}{RETRY}{event}\n{TEXT}{STOP}");
-            let error = parse_events(output.as_bytes()).unwrap_err();
+            let error = parse_output(output.as_bytes(), Output::Text).unwrap_err();
             assert!(!format!("{error:?}").contains("private-marker"));
         }
     }

@@ -1,0 +1,79 @@
+{
+  "type": "object",
+  "description": "Review of the supplied Git patch. Submit an empty findings array if there are no concrete issues.",
+  "properties": {
+    "findings": {
+      "type": "array",
+      "description": "Concrete problems introduced by the patch, each supported by visible evidence.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "object",
+            "description": "The category and impact of the finding.",
+            "properties": {
+              "category": {
+                "type": "string",
+                "description": "Classify by the main issue, not the symptom. Use other only when no listed category applies.",
+                "enum": ["bug", "security", "performance", "design", "maintainability", "readability", "test", "style", "other"]
+              },
+              "severity": {
+                "type": "string",
+                "description": "Choose by impact: critical for likely data loss, security compromise, or a widespread outage; high for serious failure under realistic conditions; medium for limited failure or material maintenance risk; low for a small actionable improvement; info for a concrete concern that does not require a change in this PR.",
+                "enum": ["critical", "high", "medium", "low", "info"]
+              }
+            },
+            "required": ["category", "severity"],
+            "additionalProperties": false
+          },
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Decoded repository-relative path from the patch, without quotes or the a/ or b/ diff prefix."
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The 1-based line in the head file, not an offset in the diff. For a suggestion this is the last line replaced. Omit without a head-side anchor."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Name the issue in one plain-text sentence."
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Explain the trigger, cause in the changed code, and impact in plain text. Include the patch evidence a reader needs. Put proposed code only in suggestion."
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Cite the specific changed code or behavior supporting the finding. This field is not displayed."
+          },
+          "suggestion": {
+            "type": "object",
+            "description": "Optional complete replacement for one contiguous range in a single head-side diff hunk. Set line to the last line replaced. Omit if the range or fix is uncertain, any replaced line is outside the patch, the replacement is unchanged, or the fix needs separate edits.",
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "Raw replacement code, preserving indentation and newlines. No prose, diff markers, or Markdown fences. An empty string deletes the range."
+              },
+              "start_line": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The first 1-based head line replaced. Include only for a multiline range."
+              }
+            },
+            "required": ["code"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["label", "file", "title", "description", "evidence"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["findings"],
+  "additionalProperties": false
+}

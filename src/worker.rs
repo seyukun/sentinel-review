@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Serialize;
 
-use crate::review::Review;
+use crate::{opencode::InvalidSubmission, review::Review};
 
 // shortcut: ファイル単位で24 KiBを目安に分割、単一ファイルで制限に達する場合はハンク単位の分割を検討
 const PATCH_TARGET: usize = 24 * 1024;
@@ -341,26 +341,31 @@ fn review_scopes(
                     scope.patch.len()
                 )
             };
-            // shortcut: 解析失敗時のみ新規セッションで1回再試行、再失敗が続く場合は構造化出力を検討
+            // shortcut: 提出が無効な場合だけ担当差分を一度再試行する
             let mut retry = false;
             let report = loop {
-                let response =
-                    run(&scope.patch, &scope.files, retry).with_context(session_error)?;
-                {
-                    let mut left = remaining.lock().unwrap();
-                    ensure!(
-                        response.len() <= *left,
-                        "OpenCode review responses exceed 1 MiB in total"
-                    );
-                    *left -= response.len();
-                }
-                match Review::parse(&response) {
+                let result = match run(&scope.patch, &scope.files, retry) {
+                    Ok(response) => {
+                        {
+                            let mut left = remaining.lock().unwrap();
+                            ensure!(
+                                response.len() <= *left,
+                                "OpenCode review responses exceed 1 MiB in total"
+                            );
+                            *left -= response.len();
+                        }
+                        Review::parse(&response)
+                    }
+                    Err(error) if error.is::<InvalidSubmission>() => Err(error),
+                    Err(error) => return Err(error).with_context(session_error),
+                };
+                match result {
                     Ok(report) => break report,
                     Err(error) if retry => return Err(error).with_context(session_error),
                     Err(_) => {
                         let _ = writeln!(
                             io::stderr().lock(),
-                            "Warning: invalid review JSON in OpenCode session {}/{}; retrying once.",
+                            "Warning: invalid review submission in OpenCode session {}/{}; retrying once.",
                             index + 1,
                             scopes.len()
                         );
@@ -882,6 +887,27 @@ mod tests {
         );
         let diagnostic = format!("{error:?}");
         assert!(!diagnostic.contains("private-response"));
+    }
+
+    #[test]
+    fn retries_a_missing_tool_submission_once() {
+        let calls = AtomicUsize::new(0);
+        let review = review_patch(
+            "diff --git a/file b/file\n",
+            NonZeroUsize::MIN,
+            |_| unreachable!(),
+            |_, _, retry| {
+                assert_eq!(retry, calls.fetch_add(1, Relaxed) == 1);
+                if retry {
+                    Ok(EMPTY_REVIEW.to_owned())
+                } else {
+                    Err(InvalidSubmission("missing submission").into())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.load(Relaxed), 2);
+        assert!(review.findings.is_empty());
     }
 
     // ワーカー別の処理順と異なる全スコープの結果順と並行上限の確認
