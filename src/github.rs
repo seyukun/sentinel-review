@@ -137,11 +137,13 @@ impl ReviewThread {
         ))
     }
 
-    pub(crate) fn overlaps(&self, path: &str, line: NonZeroU64) -> bool {
+    pub(crate) fn overlaps(&self, path: &str, (start, end): (NonZeroU64, NonZeroU64)) -> bool {
         self.path == path
             && self
                 .right_range()
-                .is_some_and(|(start, end)| (start..=end).contains(&line))
+                .is_some_and(|(thread_start, thread_end)| {
+                    start <= thread_end && thread_start <= end
+                })
     }
 
     pub(crate) fn editable(&self) -> bool {
@@ -462,9 +464,9 @@ mod tests {
             data["startLine"] = start;
             let thread = parse_thread(&data);
             assert_eq!(thread.right_range(), Some((line(2), line(2))));
-            assert!(thread.overlaps("src/example.rs", line(2)));
-            assert!(!thread.overlaps("src/example.rs", line(3)));
-            assert!(!thread.overlaps("src/Example.rs", line(2)));
+            assert!(thread.overlaps("src/example.rs", (line(1), line(3))));
+            assert!(!thread.overlaps("src/example.rs", (line(3), line(4))));
+            assert!(!thread.overlaps("src/Example.rs", (line(1), line(3))));
         }
 
         data["startLine"] = json!(1);
@@ -473,9 +475,10 @@ mod tests {
         let thread = parse_thread(&data);
         assert_eq!(thread.right_range(), Some((line(1), line(3))));
         for value in 1..=3 {
-            assert!(thread.overlaps("src/example.rs", line(value)));
+            assert!(thread.overlaps("src/example.rs", (line(value), line(value))));
         }
-        assert!(!thread.overlaps("src/example.rs", line(4)));
+        assert!(thread.overlaps("src/example.rs", (line(3), line(4))));
+        assert!(!thread.overlaps("src/example.rs", (line(4), line(5))));
     }
 
     #[test]

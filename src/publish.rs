@@ -174,11 +174,11 @@ fn plan_matches<'a>(
     let mut suppressed = HashSet::new();
     let mut updates = Vec::new();
     for matched in &artifact.thread_matches {
-        let (finding, line) = artifact
+        let (finding, range) = artifact
             .review
             .findings
             .get(matched.finding_index)
-            .and_then(|finding| finding.line.map(|line| (finding, line)))
+            .and_then(|finding| finding.line_range().map(|range| (finding, range)))
             .context("Invalid thread match in the review artifact")?;
         ensure!(
             !matched.thread_id.trim().is_empty()
@@ -192,7 +192,7 @@ fn plan_matches<'a>(
 
         let Some(thread) = live_threads
             .get(matched.thread_id.as_str())
-            .filter(|thread| !thread.is_outdated && thread.overlaps(&finding.file, line))
+            .filter(|thread| thread.overlaps(&finding.file, range))
         else {
             continue;
         };
@@ -413,10 +413,8 @@ fn native_suggestion_range(finding: &Finding) -> Option<(NonZeroU64, NonZeroU64)
     let Some(Suggestion::Code(replacement)) = &finding.suggestion else {
         return None;
     };
-    let end = finding.line?;
-    let start = replacement.start_line.unwrap_or(end);
-    (start <= end && !replacement.code.contains("```") && displayable_code(&replacement.code))
-        .then_some((start, end))
+    let range = replacement.range_ending_at(finding.line?)?;
+    (!replacement.code.contains("```") && displayable_code(&replacement.code)).then_some(range)
 }
 
 fn displayable_code(code: &str) -> bool {
@@ -488,7 +486,7 @@ fn build_payload(
             let body = finding_body(finding, false, proposal.is_some());
             // 投稿ジョブ再実行時の同一本文の再投稿防止
             if threads.iter().any(|thread| {
-                thread.overlaps(&finding.file, line)
+                thread.overlaps(&finding.file, (line, line))
                     && proposal.is_none_or(|range| thread.right_range() == Some(range))
                     && thread.root().is_some_and(|root| {
                         root.sentinel_owned() && matches_finding_body(&root.body, &body)
@@ -1024,6 +1022,40 @@ mod tests {
             {
                 assert!(!body.lines().any(|line| line == SUGGESTION_FENCE));
                 assert!(!body.contains(['\r', '\0']));
+            }
+        }
+    }
+
+    #[test]
+    fn reconciles_multiline_suggestions_with_single_line_threads() {
+        let old_body = format!("{SENTINEL_COMMENT_MARKER}\n\nThe original report");
+        let mut live = thread(&old_body);
+        live["line"] = json!(326);
+        let threads = [ReviewThread::deserialize(live).unwrap()];
+        let mut artifact = artifact(vec![code_finding(
+            "file",
+            Some(332),
+            Some(325),
+            "use_value();",
+        )]);
+
+        for update in [false, true] {
+            artifact.thread_matches = artifact
+                .review
+                .match_existing(&threads, |_| Ok(format!("[[0,0,{update}]]")))
+                .unwrap();
+            assert_eq!(artifact.thread_matches.len(), 1);
+
+            let plan = plan_matches(&artifact, &threads).unwrap();
+            assert!(plan.new_findings.is_empty());
+            if update {
+                let [("root", body)] = plan.updates.as_slice() else {
+                    panic!("expected one comment update");
+                };
+                assert!(body.ends_with("\n\n    use_value();\n"));
+                assert!(!body.lines().any(|line| line == SUGGESTION_FENCE));
+            } else {
+                assert!(plan.updates.is_empty());
             }
         }
     }
