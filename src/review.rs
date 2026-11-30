@@ -106,14 +106,12 @@ pub(crate) struct Review {
 impl Review {
     // モデル応答のJSON解析とレビュー形式の検証
     pub(crate) fn parse(response: &str) -> Result<Self> {
-        let review: Self = parse_object(response, "review")?;
-        ensure!(
-            review
-                .findings
-                .iter()
-                .all(|finding| !matches!(finding.suggestion, Some(Suggestion::Legacy(_)))),
-            "Invalid review JSON: suggestions must be code objects"
-        );
+        let mut review: Self = parse_object(response, "review")?;
+        for finding in &mut review.findings {
+            if !matches!(finding.suggestion, Some(Suggestion::Code(_))) {
+                finding.suggestion = None;
+            }
+        }
         Ok(review)
     }
 
@@ -248,7 +246,16 @@ pub(crate) struct ReviewArtifact {
 impl ReviewArtifact {
     // レビュー成果物のJSON解析と形式検証
     pub(crate) fn parse(input: &str) -> Result<Self> {
-        parse_object(input, "review artifact")
+        let artifact: Self = parse_object(input, "review artifact")?;
+        ensure!(
+            artifact
+                .review
+                .findings
+                .iter()
+                .all(|finding| !matches!(finding.suggestion, Some(Suggestion::Invalid(_)))),
+            "Invalid review artifact JSON: malformed suggestion"
+        );
+        Ok(artifact)
     }
 }
 
@@ -298,6 +305,8 @@ pub(crate) struct Finding {
 pub(crate) enum Suggestion {
     Code(#[serde(deserialize_with = "object")] Replacement),
     Legacy(#[serde(deserialize_with = "non_blank")] String),
+    #[serde(skip_serializing)]
+    Invalid(de::IgnoredAny),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -428,7 +437,7 @@ fn positive_line<'de, D: Deserializer<'de>>(
     NonZeroU64::deserialize(deserializer).map(Some)
 }
 
-// 未指定を許容し、明示的なnullは拒否
+// 未指定と明示的なnullを区別して読み込む
 fn present_suggestion<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Suggestion>, D::Error> {
@@ -476,7 +485,6 @@ mod tests {
     fn round_trips_review_artifacts() {
         let mut legacy = valid_review();
         legacy["findings"][0]["suggestion"] = json!("Move the call to the billing handler.");
-        assert!(Review::parse(&legacy.to_string()).is_err());
         for len in [40, 64] {
             let mut input = json!({
                 "base": "a".repeat(len),
@@ -611,6 +619,7 @@ mod tests {
 
         // 指摘内の重複キーと未知フィールドの拒否確認
         let mut input = valid_review();
+        input["findings"][0]["suggestion"] = Value::Null;
         let duplicate = input
             .to_string()
             .replacen("\"line\":12", "\"line\":12,\"line\":13", 1);
@@ -679,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_suggestions_in_reviews_and_artifacts() {
+    fn drops_malformed_model_suggestions_but_rejects_them_in_artifacts() {
         let mut input = valid_review();
         let finding = input["findings"][0].as_object_mut().unwrap();
         finding.remove("suggestion");
@@ -709,12 +718,32 @@ mod tests {
                 "a".repeat(40),
                 "b".repeat(40)
             );
-            assert!(Review::parse(&review).is_err(), "accepted {invalid}");
+            let review = Review::parse(&review).unwrap();
+            assert_eq!(serde_json::to_value(review).unwrap(), input, "{invalid}");
             assert!(
                 ReviewArtifact::parse(&artifact).is_err(),
                 "accepted {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn keeps_valid_model_code_alongside_ignored_suggestions() {
+        let mut valid = valid_review()["findings"][0].clone();
+        valid["suggestion"] = json!({"code": "    use_cached_value();", "start_line": 10});
+        let mut malformed = valid.clone();
+        malformed["line"] = json!(13);
+        malformed["suggestion"] = json!({"code": "use_cached_value();", "start_line": null});
+        let mut legacy = valid.clone();
+        legacy["line"] = json!(14);
+        legacy["suggestion"] = json!("Move the call to the billing handler.");
+        let mut input = json!({"findings": [valid, malformed, legacy]});
+
+        let review = Review::parse(&input.to_string()).unwrap();
+        for finding in &mut input["findings"].as_array_mut().unwrap()[1..] {
+            finding.as_object_mut().unwrap().remove("suggestion");
+        }
+        assert_eq!(serde_json::to_value(review).unwrap(), input);
     }
 
     // 検証エラーでの応答本文の非表示確認
