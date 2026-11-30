@@ -1,6 +1,7 @@
 name: Sentinel self-review
 
-on: pull_request
+on:
+  pull_request:
 
 # 同じ PR での既存コメントの照合と投稿の直列化
 concurrency:
