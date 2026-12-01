@@ -130,11 +130,13 @@ enum Command {
         llm_agent_concurrent: NonZeroUsize,
         #[arg(
             long,
-            env = "SENTINEL_TIMEOUT_SECONDS",
+            visible_alias = "timeout-seconds",
+            env = review_timeout_env(),
             value_name = "SECONDS",
-            default_value = "120"
+            default_value = "120",
+            help = "Timeout per OpenCode session (seconds, positive integer)"
         )]
-        timeout_seconds: NonZeroU32,
+        llm_agent_timeout_seconds: NonZeroU32,
         #[arg(long, env = "SENTINEL_FORMAT", value_enum, default_value = "json")]
         format: Format,
         #[arg(
@@ -168,6 +170,19 @@ fn env_unless_empty(name: &'static str) -> Option<&'static str> {
     env::var_os(name)
         .is_none_or(|value| !value.is_empty())
         .then_some(name)
+}
+
+fn review_timeout_env() -> Option<&'static str> {
+    const CURRENT: &str = "LLM_AGENT_TIMEOUT_SECONDS";
+    const LEGACY: &str = "SENTINEL_TIMEOUT_SECONDS";
+
+    if env::var_os(CURRENT).is_none_or(|value| value.is_empty())
+        && env::var_os(LEGACY).is_some_and(|value| !value.is_empty())
+    {
+        Some(LEGACY)
+    } else {
+        env_unless_empty(CURRENT)
+    }
 }
 
 // 並行数の十進数字と正の範囲の検証
@@ -235,7 +250,7 @@ fn main() -> Result<()> {
             llm_max_input_tokens,
             llm_max_output_tokens,
             llm_agent_concurrent,
-            timeout_seconds,
+            llm_agent_timeout_seconds,
             format: Format::Json,
             artifact,
         } => run_review(
@@ -257,7 +272,7 @@ fn main() -> Result<()> {
                 env::var_os(opencode::PROVIDER_API_KEY_ENV),
             )?,
             llm_agent_concurrent,
-            Duration::from_secs(u64::from(timeout_seconds.get())),
+            Duration::from_secs(u64::from(llm_agent_timeout_seconds.get())),
             artifact.as_deref(),
         ),
         Command::Publish {
@@ -369,6 +384,27 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn accepts_current_and_legacy_review_timeout_flags() {
+        for flag in ["--llm-agent-timeout-seconds", "--timeout-seconds"] {
+            let cli =
+                Cli::try_parse_from(["sentinel", "review", "--base=HEAD", flag, "600"]).unwrap();
+            let Command::Review {
+                llm_agent_timeout_seconds,
+                ..
+            } = cli.command
+            else {
+                panic!("expected the review command");
+            };
+            assert_eq!(llm_agent_timeout_seconds.get(), 600);
+
+            let error = Cli::try_parse_from(["sentinel", "review", "--base=HEAD", flag, "0"])
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        }
     }
 
     #[test]

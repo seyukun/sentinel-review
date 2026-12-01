@@ -35,6 +35,9 @@ inputs:
   LLM_AGENT_CONCURRENT:
     description: Maximum concurrent review sessions (positive integer, 1 runs groups in sequence)
     required: false
+  LLM_AGENT_TIMEOUT_SECONDS:
+    description: Timeout per OpenCode session in seconds (positive integer, defaults to 120)
+    required: false
   model:
     description: OpenCode model in provider/model[#variant] form
     required: false
@@ -45,7 +48,7 @@ inputs:
     description: Provider API key from GitHub Actions secrets
     required: false
   timeout-seconds:
-    description: OpenCode review timeout in seconds (defaults to 120)
+    description: Legacy alias for LLM_AGENT_TIMEOUT_SECONDS
     required: false
   format:
     description: Review output format (defaults to json)
@@ -127,6 +130,7 @@ runs:
         LLM_MAX_INPUT_TOKENS: ${{ inputs.LLM_MAX_INPUT_TOKENS }}
         LLM_MAX_OUTPUT_TOKENS: ${{ inputs.LLM_MAX_OUTPUT_TOKENS }}
         LLM_AGENT_CONCURRENT: ${{ inputs.LLM_AGENT_CONCURRENT }}
+        LLM_AGENT_TIMEOUT_SECONDS: ${{ inputs.LLM_AGENT_TIMEOUT_SECONDS }}
         SENTINEL_MODEL: ${{ inputs.model }}
         SENTINEL_PROVIDERS: ${{ inputs.providers }}
         SENTINEL_PROVIDER_API_KEY: ${{ inputs.api-key }}
@@ -138,7 +142,7 @@ runs:
         # 空の任意入力の除去
         for name in LLM_API_TYPE LLM_API_URL LLM_MODEL_ID LLM_API_KEY \
           LLM_REASONING_EFFORT LLM_MAX_INPUT_TOKENS LLM_MAX_OUTPUT_TOKENS LLM_AGENT_CONCURRENT \
-          SENTINEL_HEAD SENTINEL_LANGUAGE SENTINEL_MODEL SENTINEL_PROVIDERS \
+          LLM_AGENT_TIMEOUT_SECONDS SENTINEL_HEAD SENTINEL_LANGUAGE SENTINEL_MODEL SENTINEL_PROVIDERS \
           SENTINEL_PROVIDER_API_KEY SENTINEL_TIMEOUT_SECONDS SENTINEL_FORMAT; do
           [[ -n "${!name:-}" ]] || unset "$name"
         done

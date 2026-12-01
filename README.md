@@ -25,6 +25,7 @@ steps:
       LLM_MAX_INPUT_TOKENS: ${{ vars.LLM_MAX_INPUT_TOKENS }}
       LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
       LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
+      LLM_AGENT_TIMEOUT_SECONDS: ${{ vars.LLM_AGENT_TIMEOUT_SECONDS }}
 ```
 
 The actions and the `v1` tag have not been published yet. Use `@v1` after publication, or replace `v1` with a trusted, published commit SHA that contains both actions.
@@ -73,6 +74,7 @@ jobs:
           LLM_MAX_INPUT_TOKENS: ${{ vars.LLM_MAX_INPUT_TOKENS }}
           LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
           LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
+          LLM_AGENT_TIMEOUT_SECONDS: ${{ vars.LLM_AGENT_TIMEOUT_SECONDS }}
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -117,7 +119,7 @@ The review job needs `pull-requests: read` for comparison. The publisher recheck
 
 ### Review action inputs
 
-In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates the OpenCode JSON configuration automatically. Leave `LLM_API_TYPE`, `LLM_API_URL`, `LLM_MODEL_ID`, `LLM_API_KEY`, `LLM_REASONING_EFFORT`, `LLM_MAX_INPUT_TOKENS`, and `LLM_MAX_OUTPUT_TOKENS` unset when using native OpenCode inputs (`model`, `providers` including `{}`, or `api-key`). `LLM_AGENT_CONCURRENT` works in both modes.
+In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates the OpenCode JSON configuration automatically. Leave `LLM_API_TYPE`, `LLM_API_URL`, `LLM_MODEL_ID`, `LLM_API_KEY`, `LLM_REASONING_EFFORT`, `LLM_MAX_INPUT_TOKENS`, and `LLM_MAX_OUTPUT_TOKENS` unset when using native OpenCode inputs (`model`, `providers` including `{}`, or `api-key`). `LLM_AGENT_CONCURRENT` and `LLM_AGENT_TIMEOUT_SECONDS` work in both modes.
 
 | Input | Description | Default |
 | --- | --- | --- |
@@ -132,10 +134,10 @@ In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates t
 | `LLM_MAX_INPUT_TOKENS` | Input token limit and shared context window in API mode | OpenCode defaults |
 | `LLM_MAX_OUTPUT_TOKENS` | Output token limit per request in API mode | OpenCode default |
 | `LLM_AGENT_CONCURRENT` | Maximum number of concurrent review sessions (positive integer) | `1` |
+| `LLM_AGENT_TIMEOUT_SECONDS` | Timeout per OpenCode session in seconds (positive integer). Falls back to the legacy `timeout-seconds` input if unset or empty. | `120` |
 | `model` | Native OpenCode `provider/model`, optionally with `#variant` | Required in native mode |
 | `providers` | Native [OpenCode provider definitions](https://opencode.ai/docs/providers/) as a JSON object, including custom endpoints and request settings | `{}` |
 | `api-key` | Provider API key from GitHub Secrets | Unset |
-| `timeout-seconds` | Timeout per OpenCode review session, in seconds (positive integer) | `120` |
 | `format` | Output format | `json` (only supported value) |
 | `working-directory` | Path to the repository to review, relative to the workflow workspace | `.` |
 
@@ -180,7 +182,9 @@ sentinel review --base main --language en --llm-max-input-tokens 1M --llm-max-ou
 
 Use `--language en` or `--language ja`, or set `SENTINEL_LANGUAGE`. This sets the language of the generated title, description, and evidence. Suggested code, JSON keys, category and severity labels, and file paths are not translated.
 
-For native OpenCode settings, use `--model`, optional `--providers`, and `SENTINEL_PROVIDER_API_KEY` if needed. Leave the API-mode flags and variables unset; `LLM_AGENT_CONCURRENT` can still be set.
+Set the session timeout with `--llm-agent-timeout-seconds` or `LLM_AGENT_TIMEOUT_SECONDS`. The legacy `--timeout-seconds` flag is an alias, and `SENTINEL_TIMEOUT_SECONDS` is used if the new variable is unset or empty.
+
+For native OpenCode settings, use `--model`, optional `--providers`, and `SENTINEL_PROVIDER_API_KEY` if needed. Leave the API-mode flags and variables unset; `LLM_AGENT_CONCURRENT` and `LLM_AGENT_TIMEOUT_SECONDS` can still be set.
 
 Sentinel reviews committed changes from the merge base to the head. JSON goes to stdout; an empty diff returns `{"findings":[]}` without starting OpenCode. Run and validation errors go to stderr and produce a nonzero exit code. Finding severity does not affect the exit code.
 

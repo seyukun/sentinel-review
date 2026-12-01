@@ -25,6 +25,7 @@ steps:
       LLM_MAX_INPUT_TOKENS: ${{ vars.LLM_MAX_INPUT_TOKENS }}
       LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
       LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
+      LLM_AGENT_TIMEOUT_SECONDS: ${{ vars.LLM_AGENT_TIMEOUT_SECONDS }}
 ```
 
 Action のコードと `v1` タグはまだ公開されていません。ここでの `@v1` は公開後の指定例です。両方の Action を含む信頼済みのコミットが公開されていれば、`v1` の代わりに同じコミット SHA を指定できます。
@@ -73,6 +74,7 @@ jobs:
           LLM_MAX_INPUT_TOKENS: ${{ vars.LLM_MAX_INPUT_TOKENS }}
           LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
           LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
+          LLM_AGENT_TIMEOUT_SECONDS: ${{ vars.LLM_AGENT_TIMEOUT_SECONDS }}
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -117,7 +119,7 @@ jobs:
 
 ### レビュー Action の入力
 
-API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定します。OpenCode の JSON 設定は Sentinel が自動生成します。OpenCode のネイティブ入力（`model`、`providers`（`{}` も含む）、`api-key`）を使う場合は、`LLM_API_TYPE`、`LLM_API_URL`、`LLM_MODEL_ID`、`LLM_API_KEY`、`LLM_REASONING_EFFORT`、`LLM_MAX_INPUT_TOKENS`、`LLM_MAX_OUTPUT_TOKENS` を指定しないでください。`LLM_AGENT_CONCURRENT` はどちらのモードでも使えます。
+API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定します。OpenCode の JSON 設定は Sentinel が自動生成します。OpenCode のネイティブ入力（`model`、`providers`（`{}` も含む）、`api-key`）を使う場合は、`LLM_API_TYPE`、`LLM_API_URL`、`LLM_MODEL_ID`、`LLM_API_KEY`、`LLM_REASONING_EFFORT`、`LLM_MAX_INPUT_TOKENS`、`LLM_MAX_OUTPUT_TOKENS` を指定しないでください。`LLM_AGENT_CONCURRENT` と `LLM_AGENT_TIMEOUT_SECONDS` はどちらのモードでも使えます。
 
 | 入力 | 説明 | 既定値 |
 | --- | --- | --- |
@@ -132,10 +134,10 @@ API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定し�
 | `LLM_MAX_INPUT_TOKENS` | API モードでの入力トークン上限と入出力で共有するコンテキストウィンドウ | OpenCode の既定値 |
 | `LLM_MAX_OUTPUT_TOKENS` | API モードでの 1 リクエストあたりの出力トークン上限 | OpenCode の既定値 |
 | `LLM_AGENT_CONCURRENT` | 同時に実行するレビューセッション数の上限（正の整数） | `1` |
+| `LLM_AGENT_TIMEOUT_SECONDS` | OpenCode の 1 セッションあたりの制限時間（秒、正の整数）。未設定または空の場合は旧入力の `timeout-seconds` を使用 | `120` |
 | `model` | OpenCode の `provider/model`。末尾に `#variant` を指定可能 | ネイティブ設定では必須 |
 | `providers` | 接続先やリクエスト設定を含む [OpenCode 公式のプロバイダー定義](https://opencode.ai/docs/providers/)の JSON オブジェクト | `{}` |
 | `api-key` | GitHub Secrets から渡すプロバイダーの API キー | 未設定 |
-| `timeout-seconds` | OpenCode のレビューセッションごとの実行時間の上限（秒、正の整数） | `120` |
 | `format` | 出力形式 | `json` のみ |
 | `working-directory` | ワークフローの作業領域から見たレビュー対象リポジトリのパス | `.` |
 
@@ -180,7 +182,9 @@ sentinel review --base main --language ja --llm-max-input-tokens 1M --llm-max-ou
 
 `--language ja`、`--language en`、または環境変数 `SENTINEL_LANGUAGE` で言語を指定できます。対象は指摘の見出し・説明・根拠です。修正案のコード、JSON のキー、分類・重大度ラベル、ファイルパスは翻訳しません。
 
-OpenCode ネイティブ設定を使う場合は、`--model` と、必要に応じて `--providers` や `SENTINEL_PROVIDER_API_KEY` を指定します。API モード用のフラグと環境変数は指定しませんが、`LLM_AGENT_CONCURRENT` は指定できます。
+セッションの制限時間は `--llm-agent-timeout-seconds` または環境変数 `LLM_AGENT_TIMEOUT_SECONDS` で指定できます。旧フラグの `--timeout-seconds` も使えます。新しい環境変数が未設定または空の場合は、旧環境変数の `SENTINEL_TIMEOUT_SECONDS` を使います。
+
+OpenCode ネイティブ設定を使う場合は、`--model` と、必要に応じて `--providers` や `SENTINEL_PROVIDER_API_KEY` を指定します。API モード用のフラグと環境変数は指定しませんが、`LLM_AGENT_CONCURRENT` と `LLM_AGENT_TIMEOUT_SECONDS` は指定できます。
 
 マージベースから head までのコミット済み差分をレビューし、結果を JSON で標準出力に書き出します。空差分なら OpenCode を起動せず `{"findings":[]}` を返します。実行や検証の失敗時は、標準エラー出力に理由を表示し、非ゼロで終了します。指摘の重大度は終了コードに影響しません。
 
