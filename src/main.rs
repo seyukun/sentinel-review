@@ -294,7 +294,8 @@ fn run_review(
     timeout: Duration,
     artifact_path: Option<&Path>,
 ) -> Result<()> {
-    let change = diff::committed_diff(&env::current_dir()?, base, head)?;
+    let repository = env::current_dir()?;
+    let change = diff::committed_diff(&repository, base, head)?;
     let run = |prompt: &str| opencode::run(prompt, &config, timeout, opencode::Output::Text);
 
     // 差分のみの独立レビューの集約
@@ -310,8 +311,8 @@ fn run_review(
         opencode::run(&prompt, &config, timeout, opencode::Output::Review)
     })?;
 
-    // 全レビュー完了後のみの履歴比較
-    let thread_matches = if review.findings.iter().any(|finding| finding.line.is_some()) {
+    // 履歴は全レビュー完了後の投稿計画にだけ使う
+    let (thread_matches, thread_resolutions) = if artifact_path.is_some() {
         let threads =
             github::event_review_threads(&change.base, &change.head).unwrap_or_else(|_| {
                 let _ = writeln!(
@@ -320,7 +321,7 @@ fn run_review(
                 );
                 Vec::new()
             });
-        review
+        let matches = review
             .match_existing(&threads, run)
             .unwrap_or_else(|error| {
                 let _ = writeln!(
@@ -328,9 +329,23 @@ fn run_review(
                     "Warning: review thread comparison skipped: {error}; keeping all findings."
                 );
                 Vec::new()
-            })
+            });
+        let resolutions = review
+            .fixed_threads(
+                &threads,
+                |reviewed, path| diff::thread_patch(&repository, reviewed, &change.head, path),
+                run,
+            )
+            .unwrap_or_else(|error| {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Warning: review thread fix verification skipped: {error}."
+                );
+                Vec::new()
+            });
+        (matches, resolutions)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     // 成果物の任意出力とレビュー結果の標準出力
@@ -339,6 +354,7 @@ fn run_review(
         head: change.head,
         review,
         thread_matches,
+        thread_resolutions,
     };
     if let Some(path) = artifact_path {
         write_artifact(path, &artifact)?;
@@ -478,6 +494,7 @@ mod tests {
             head: "b".repeat(40),
             review: Review::default(),
             thread_matches: Vec::new(),
+            thread_resolutions: Vec::new(),
         };
         write_artifact(&path, &artifact).unwrap();
         let input = fs::read_to_string(&path).unwrap();

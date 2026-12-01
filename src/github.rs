@@ -10,6 +10,8 @@ use crate::process::capture;
 pub(crate) const API_LIMIT: usize = 1024 * 1024;
 pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const SENTINEL_COMMENT_MARKER: &str = "<!-- sentinel-review:v1 -->";
+// shortcut: 更新と解決を各50件まで、超過時の分割実行
+pub(crate) const THREAD_MUTATION_LIMIT: usize = 50;
 const COMMENT_BODY_LIMIT: usize = 60 * 1024;
 const THREAD_LOOKUP: &str = "GitHub review thread lookup";
 const INVALID_THREADS: &str = "invalid response from GitHub review thread lookup";
@@ -23,29 +25,45 @@ query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
       baseRefOid
       headRefOid
       reviewThreads(first: 100, after: $endCursor) {
-        nodes {
-          id
-          isResolved
-          isOutdated
-          subjectType
-          path
-          line
-          startLine
-          diffSide
-          startDiffSide
-          comments(first: 1) {
-            totalCount
-            nodes {
-              id
-              body
-              author { __typename login }
-              viewerDidAuthor
-              pullRequestReview { body }
-            }
-          }
-        }
+        nodes { ...SentinelThread }
         pageInfo { hasNextPage endCursor }
       }
+    }
+  }
+}
+"#;
+
+const REVIEW_THREAD_QUERY: &str = r#"
+query($id: ID!) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      ...SentinelThread
+      pullRequest { state baseRefOid headRefOid }
+    }
+  }
+}
+"#;
+
+const REVIEW_THREAD_FIELDS: &str = r#"
+fragment SentinelThread on PullRequestReviewThread {
+  id
+  isResolved
+  isOutdated
+  subjectType
+  path
+  line
+  startLine
+  diffSide
+  startDiffSide
+  comments(first: 1) {
+    totalCount
+    nodes {
+      id
+      body
+      originalCommit { oid }
+      author { __typename login }
+      viewerDidAuthor
+      pullRequestReview { body }
     }
   }
 }
@@ -90,6 +108,7 @@ struct ThreadComments {
 pub(crate) struct ReviewComment {
     pub(crate) id: String,
     pub(crate) body: String,
+    original_commit: Option<CommentCommit>,
     author: Option<CommentAuthor>,
     #[serde(default)]
     viewer_did_author: bool,
@@ -106,6 +125,11 @@ struct CommentAuthor {
 #[derive(Deserialize)]
 struct CommentReview {
     body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CommentCommit {
+    oid: String,
 }
 
 impl ReviewThread {
@@ -163,6 +187,12 @@ impl ReviewThread {
 }
 
 impl ReviewComment {
+    pub(crate) fn original_commit(&self) -> Option<&str> {
+        self.original_commit
+            .as_ref()
+            .map(|commit| commit.oid.as_str())
+    }
+
     pub(crate) fn sentinel_owned(&self) -> bool {
         let actions_bot = self.author.as_ref().is_some_and(|author| {
             author.kind.as_deref() == Some("Bot")
@@ -306,7 +336,7 @@ pub(crate) fn review_threads(
             "--paginate",
             "--slurp",
             "-f",
-            &format!("query={REVIEW_THREADS_QUERY}"),
+            &format!("query={REVIEW_THREADS_QUERY}{REVIEW_THREAD_FIELDS}"),
             "-f",
             &format!("owner={owner}"),
             "-f",
@@ -320,25 +350,58 @@ pub(crate) fn review_threads(
     collect_threads(&pages, base, head)
 }
 
+// Resolve直前に、列挙済みのスレッドと所属PRを一緒に再取得する
+pub(crate) fn current_review_thread(
+    config: &Path,
+    id: &str,
+    base: &str,
+    head: &str,
+) -> Result<Option<ReviewThread>> {
+    let response: Value = get_json(
+        gh_api("graphql", config).args([
+            "-f",
+            &format!("query={REVIEW_THREAD_QUERY}{REVIEW_THREAD_FIELDS}"),
+            "-f",
+            &format!("id={id}"),
+        ]),
+        THREAD_LOOKUP,
+        API_LIMIT,
+    )?;
+    let node = graphql_result(&response, "/data/node", INVALID_THREADS)?;
+    if node.is_null() {
+        return Ok(None);
+    }
+    ensure!(node["id"].as_str() == Some(id), INVALID_THREADS);
+    if !current_pull(&node["pullRequest"], base, head)? {
+        return Ok(None);
+    }
+    let thread = ReviewThread::deserialize(node).map_err(|_| anyhow!(INVALID_THREADS))?;
+    Ok(Some(thread))
+}
+
 fn collect_threads(pages: &[Value], base: &str, head: &str) -> Result<Option<Vec<ReviewThread>>> {
     ensure!(!pages.is_empty(), INVALID_THREADS);
     let mut threads = Vec::new();
     let mut current = true;
     for page in pages {
         let pull = graphql_result(page, "/data/repository/pullRequest", INVALID_THREADS)?;
-        let state = pull["state"].as_str().context(INVALID_THREADS)?;
-        ensure!(
-            matches!(state, "OPEN" | "CLOSED" | "MERGED"),
-            INVALID_THREADS
-        );
-        let base_oid = pull["baseRefOid"].as_str().context(INVALID_THREADS)?;
-        let head_oid = pull["headRefOid"].as_str().context(INVALID_THREADS)?;
-        current &= state == "OPEN" && base_oid == base && head_oid == head;
+        current &= current_pull(pull, base, head)?;
         let nodes = Vec::<ReviewThread>::deserialize(&pull["reviewThreads"]["nodes"])
             .map_err(|_| anyhow!(INVALID_THREADS))?;
         threads.extend(nodes);
     }
     Ok(current.then_some(threads))
+}
+
+fn current_pull(pull: &Value, base: &str, head: &str) -> Result<bool> {
+    let state = pull["state"].as_str().context(INVALID_THREADS)?;
+    ensure!(
+        matches!(state, "OPEN" | "CLOSED" | "MERGED"),
+        INVALID_THREADS
+    );
+    let base_oid = pull["baseRefOid"].as_str().context(INVALID_THREADS)?;
+    let head_oid = pull["headRefOid"].as_str().context(INVALID_THREADS)?;
+    Ok(state == "OPEN" && base_oid == base && head_oid == head)
 }
 
 pub(crate) fn update_comment(config: &Path, comment_id: &str, body: &str) -> Result<()> {

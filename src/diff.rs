@@ -1,5 +1,6 @@
 use std::{
     io::Read,
+    ops::Range,
     path::Path,
     process::{Command, Stdio},
 };
@@ -22,28 +23,117 @@ pub(crate) fn committed_diff(repo: &Path, base: &str, head: &str) -> Result<Chan
     let base = resolve_commit(repo, base).context("could not resolve base ref")?;
     let head = resolve_commit(repo, head).context("could not resolve head ref")?;
 
-    // `head` の属性指定による未コミットの `.gitattributes` の影響回避
     let patch = git_stdout(
-        git(repo).arg(format!("--attr-source={head}")).args([
-            "diff",
-            "--merge-base",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-relative",
-            "--no-renames",
-            "--submodule=short",
-            "--ignore-submodules=none",
-            "--unified=3",
-            "--inter-hunk-context=0",
-            "--default-prefix",
-            &base,
-            &head,
-            "--",
-        ]),
+        diff_command(repo, &head).args(["--merge-base", &base, &head, "--"]),
         "diff --merge-base",
     )?;
     Ok(Change { base, head, patch })
+}
+
+// スレッド作成時のコミットから現在までの対象ファイルの変更だけを取得
+pub(crate) fn thread_patch(repo: &Path, reviewed: &str, head: &str, path: &str) -> Result<String> {
+    ensure!(
+        is_commit_id(reviewed) && is_commit_id(head),
+        "invalid commit ID"
+    );
+    ensure!(
+        !path.split('/').any(|part| matches!(part, "" | "." | "..")),
+        "invalid review thread path"
+    );
+    if reviewed == head {
+        return Ok(String::new());
+    }
+    let ancestor = git(repo)
+        .args(["merge-base", "--is-ancestor", reviewed, head])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("could not check the thread's reviewed commit")?;
+    ensure!(
+        ancestor.success(),
+        "thread commit is not an available ancestor"
+    );
+    // GitHubのパスは、CLIの起動位置にかかわらずリポジトリ直下からの相対パス。
+    let mut command = diff_command(repo, head);
+    for name in [
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        command.env_remove(name);
+    }
+    let patch = git_stdout(
+        command.args([
+            "--diff-filter=M",
+            reviewed,
+            head,
+            "--",
+            &format!(":(top,literal){path}"),
+        ]),
+        "diff for review thread",
+    )?;
+    ensure!(
+        patch
+            .lines()
+            .filter(|line| line.starts_with("diff --git "))
+            .take(2)
+            .count()
+            <= 1,
+        "review thread patch spans multiple files"
+    );
+    Ok(patch)
+}
+
+fn diff_command(repo: &Path, head: &str) -> Command {
+    let mut command = git(repo);
+    // `head` の属性指定による未コミットの `.gitattributes` の影響回避
+    command.arg(format!("--attr-source={head}")).args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-relative",
+        "--no-renames",
+        "--submodule=short",
+        "--ignore-submodules=none",
+        "--unified=3",
+        "--inter-hunk-context=0",
+        "--default-prefix",
+    ]);
+    command
+}
+
+// 前後両側の範囲を持つ完全な統合差分ヘッダーの解析
+pub(crate) fn hunk_ranges(header: &str) -> Option<(Range<u64>, Range<u64>)> {
+    let (old, rest) = header.strip_prefix("@@ -")?.split_once(" +")?;
+    let (new, section) = rest.split_once(" @@")?;
+    if !section.is_empty() && !section.starts_with(' ') {
+        return None;
+    }
+    Some((line_range(old)?, line_range(new)?))
+}
+
+// 省略可能な行数と空範囲の基点を考慮した行範囲の変換
+fn line_range(range: &str) -> Option<Range<u64>> {
+    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+    if !start
+        .bytes()
+        .chain(count.bytes())
+        .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut start: u64 = start.parse().ok()?;
+    let count = count.parse().ok()?;
+    if count == 0 {
+        start = start.checked_add(1)?;
+    }
+    if start == 0 {
+        return None;
+    }
+    Some(start..start.checked_add(count)?)
 }
 
 // Git参照の解決とコミットIDの検証
@@ -197,6 +287,43 @@ mod tests {
 
         fs::remove_file(repo.join(".gitattributes")).unwrap();
         assert_eq!(committed_diff(repo, "base", "HEAD").unwrap(), clean);
+    }
+
+    #[test]
+    fn checks_thread_changes_between_exact_commits_and_for_a_literal_path() {
+        let dir = repo();
+        let repo = dir.path();
+        let unrelated_head = run_git(repo, &["rev-parse", "HEAD"]);
+        commit_file(repo, "file[1].rs", b"broken\n");
+        commit_file(repo, "file1.rs", b"unrelated\n");
+        fs::create_dir(repo.join("nested")).unwrap();
+        commit_file(repo, "nested/file[1].rs", b"unrelated nested\n");
+        let reviewed = run_git(repo, &["rev-parse", "HEAD"]);
+        commit_file(repo, "file[1].rs", b"fixed\n");
+        commit_file(repo, "file1.rs", b"unrelated change\n");
+        commit_file(repo, "nested/file[1].rs", b"unrelated nested change\n");
+        commit_file(repo, "added.rs", b"new file\n");
+        let head = run_git(repo, &["rev-parse", "HEAD"]);
+
+        let patch = thread_patch(repo, &reviewed, &head, "file[1].rs").unwrap();
+        assert!(patch.contains("\n-broken\n+fixed\n"));
+        assert!(!patch.contains("file1.rs"));
+        assert_eq!(
+            thread_patch(&repo.join("nested"), &reviewed, &head, "file[1].rs").unwrap(),
+            patch
+        );
+        assert!(
+            thread_patch(repo, &reviewed, &head, "added.rs")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            thread_patch(repo, &head, &head, "file[1].rs")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(thread_patch(repo, &head, &reviewed, "file[1].rs").is_err());
+        assert!(thread_patch(repo, &unrelated_head, &head, ".").is_err());
     }
 
     // 空差分の受理と不正なrefの拒否確認

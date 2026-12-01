@@ -85,13 +85,17 @@ jobs:
 
   publish:
     needs: review
-    if: needs.review.outputs.artifact-id != ''
+    if: >-
+      github.server_url == 'https://github.com' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !cancelled()
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       pull-requests: write
     steps:
       - id: result
+        if: needs.review.outputs.artifact-id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ needs.review.outputs.artifact-id }}
@@ -99,13 +103,17 @@ jobs:
       - uses: seyukun/sentinel-review/publish@v1
         with:
           pr-number: ${{ github.event.pull_request.number }}
-          review-file: ${{ steps.result.outputs.download-path }}/review.json
+          review-file: ${{ steps.result.outputs.download-path != '' && format('{0}/review.json', steps.result.outputs.download-path) || '' }}
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
           github-token: ${{ github.token }}
 ```
 
-投稿前に PR が開いており、base と head のコミットがレビュー時点と一致することを確認します。PR 差分の変更後側に位置を確認できた指摘は、最大 50 件まで **Files changed** のインラインコメントにします。残りの指摘はレビュー本文に載せます。指摘がない場合や、PR がレビュー時点から更新された場合は投稿しません。
+対象の PR では、ワークフローがキャンセルされていなければ、レビュージョブが失敗したりスキップされたりしても投稿ジョブは実行されます。成果物がない場合は、PR イベントの base と head のコミットを使って Outdated スレッドの Resolve だけを行います。ダウンロードに失敗した場合や成果物が不正な場合は、投稿ジョブが失敗します。
 
-指摘には `Other | Low` のような分類と重大度の色付きバッジ、問題を伝える短いレベル 1 見出し、原因と影響を差分の根拠とともに示す説明を、この順に表示します。修正案があれば、最後に **Suggestion:** を表示します。分類は Bug、Security、Performance、Design、Maintainability、Readability、Test、Style、Other の 9 種類です。レビューの冒頭にはインラインと本文それぞれの指摘件数を表示します。ファイル名と行番号は、GitHub が表示するインラインコメントでは繰り返さず、本文に載せる指摘に添えます。
+投稿 Action は、PR が開いており、現在の base と head が成果物と一致することを確認します。成果物なしで Resolve する場合は PR イベントと比較します。PR 差分の変更後側に位置を確認できた指摘は、最大 50 件まで **Files changed** のインラインコメントにします。残りの指摘はレビュー本文に載せます。指摘がない場合や、PR がレビュー時点から更新された場合は投稿しません。
+
+指摘には `Other | Low` のような分類と重大度の色付きバッジ、問題を伝える短い Markdown 見出し、原因と影響を差分の根拠とともに示す説明文を、この順に表示します。修正案があれば、最後に **Suggestion:** を表示します。分類は Bug、Security、Performance、Design、Maintainability、Readability、Test、Style、Other の 9 種類です。レビューの冒頭にはインラインと本文それぞれの指摘件数を表示します。ファイル名と行番号は、GitHub が表示するインラインコメントでは繰り返さず、本文に載せる指摘に添えます。
 
 インラインの **Suggestion:** が変更後側の同じ差分ハンク内にある連続した行（1 行以上）を置き換える場合、コードを確認して GitHub の **Commit suggestion** から PR ブランチに直接適用できます。そのブランチを編集する権限が必要ですが、Sentinel の追加設定は不要です。修正案は自動では適用されません。既存コメントでは、修正案の対象がコメントの行範囲と完全に一致する必要があります。レビュー本文に載る場合や、直接適用できる形式にできない場合は、安全に表示できる修正案のみ通常のコードブロックで示します。適用ボタンは付きません。
 
@@ -113,9 +121,11 @@ jobs:
 
 [Ponytail Review](../vendor/ponytail/skills/ponytail-review/SKILL.md) は差分から何を指摘するかの判断に、[Ponytail](../vendor/ponytail/skills/ponytail/SKILL.md) は安全に直せる最小限の修正案に使います。両方とも [Ponytail v5.1.0（`9cc65d0`）](https://github.com/DietrichGebert/ponytail/tree/9cc65d03aa2da1db7121b912d03596409ee340b8) の原文を同梱しています。指摘の文章は `language` の指定に従います。
 
-最初のレビューは差分だけで行います。その後、指摘の行が、同じファイルの変更後側にある非 Outdated スレッドの行範囲に含まれる場合だけ、モデルをもう 1 回呼び出して照合します。文言が違っても同じ問題なら再投稿しません。新しい指摘が役立つ訂正や情報を加えるときは、未解決で返信のない Sentinel 自身のコメントを更新できます。解決済みスレッドと一致する指摘も再投稿せず、別の問題や判断がつかない指摘は残します。照合に失敗した場合や上限を超えた場合は警告を出し、指摘を残します。
+最初のレビューは既存コメントを含めず、差分だけで行います。その後、新しい指摘を、同じファイルの変更後側で行範囲が重なる非 Outdated のインラインスレッドとモデルで照合します。文言が違っても同じ問題なら再投稿しません。新しい指摘が役立つ訂正や情報を加えるときは、未解決で返信のない Sentinel 自身のコメントを更新できます。解決済みスレッドと一致する指摘も再投稿せず、別の問題や判断がつかない指摘は残します。照合に失敗した場合や上限を超えた場合は警告を出し、指摘を残します。
 
-照合にはレビュージョブの `pull-requests: read` が必要です。投稿ジョブでは現在の PR とスレッドを再確認します。新しい指摘がない場合も、Outdated になった Sentinel 自身のインラインスレッドは Resolve します。解決済みにした会話は残ります。GitHub では、投稿・編集用の `pull-requests: write` に加え、Resolve に `contents: write` が必要です。1 回の実行で編集と Resolve をそれぞれ最大 50 件行います。
+モデルは、Sentinel 自身の未解決かつ非 Outdated のインラインスレッドについても、Resolve を提案できます。返信がなく、元のレビュー対象コミットから現在の PR の head までの差分で、スレッドと重なるハンクに具体的な修正がある場合に限ります。同じファイルに、行範囲が重なる新規指摘や行番号のない新規指摘があれば、Resolve しません。投稿ジョブは Resolve の直前に PR とスレッドの最新状態を再確認します。判断がつかなければ未解決のまま残します。
+
+Outdated になった Sentinel 自身の未解決インラインスレッドは、新しい指摘や成果物がなくても、返信の有無にかかわらず Resolve します。解決済みにした会話は残ります。スレッドの取得にはレビュージョブの `pull-requests: read` が必要です。投稿ジョブには、投稿・編集用の `pull-requests: write` と、Resolve 用の `contents: write` が必要です。1 回の実行で、コメントの編集とスレッドの Resolve はそれぞれ最大 50 件です。
 
 ### レビュー Action の入力
 
@@ -151,17 +161,19 @@ API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定し�
 
 各 OpenCode レビューセッションは独立しており、担当の差分だけを受け取ります。`LLM_AGENT_CONCURRENT` は同時実行数の上限です。既定値の `1` ではセッションを順番に、`2` では最大 2 セッションを並行して実行します。差分を安全に分けられない場合や、いずれかのレビューが失敗した場合はエラーになります。
 
-レビュー Action は指摘と照合結果を含む `review-file` と、投稿前の指摘一覧である `review-json` を出力します。投稿ジョブは現在のスレッドを確認してから、投稿・編集・Resolve を行います。
+レビュー Action は指摘とスレッドへの対応案を含む `review-file` と、投稿前の指摘一覧である `review-json` を出力します。投稿ジョブは現在のスレッドを確認してから、投稿・編集・Resolve を行います。
 
 ### 投稿 Action の入力
 
-レビュー成果物の投稿は、別ジョブのステップから `uses: seyukun/sentinel-review/publish@<ref>` で実行できます。
+レビュー成果物の投稿や Outdated スレッドだけの Resolve は、別ジョブのステップから `uses: seyukun/sentinel-review/publish@<ref>` で実行できます。`review-file` が未指定または空なら、`base` と `head` の両方が必須です。空でない `review-file` が指定されていれば `base` と `head` は使いません。
 
 | 入力 | 説明 | 既定値 |
 | --- | --- | --- |
 | `pr-number` | GitHub の PR 番号 | 必須 |
-| `review-file` | ダウンロードしたレビュー結果の JSON ファイルの絶対パス | 必須 |
-| `github-token` | 投稿用の `pull-requests: write` と、Outdated の Resolve 用の `contents: write` を持つ GitHub トークン | 必須 |
+| `review-file` | ダウンロードしたレビュー結果の JSON ファイルの絶対パス | 未設定 |
+| `base` | PR イベントのベースコミットの完全な SHA（16 進数 40 桁または 64 桁） | 未設定 |
+| `head` | PR イベントのヘッドコミットの完全な SHA（16 進数 40 桁または 64 桁） | 未設定 |
+| `github-token` | 投稿・編集用の `pull-requests: write` と、スレッドの Resolve 用の `contents: write` を持つ GitHub トークン | 必須 |
 | `repository` | `owner/repo` 形式の GitHub リポジトリ | ワークフローのリポジトリ |
 
 ## ローカル CLI
@@ -186,7 +198,7 @@ sentinel review --base main --language ja --llm-max-input-tokens 1M --llm-max-ou
 
 OpenCode ネイティブ設定を使う場合は、`--model` と、必要に応じて `--providers` や `SENTINEL_PROVIDER_API_KEY` を指定します。API モード用のフラグと環境変数は指定しませんが、`LLM_AGENT_CONCURRENT` と `LLM_AGENT_TIMEOUT_SECONDS` は指定できます。
 
-マージベースから head までのコミット済み差分をレビューし、結果を JSON で標準出力に書き出します。空差分なら OpenCode を起動せず `{"findings":[]}` を返します。実行や検証の失敗時は、標準エラー出力に理由を表示し、非ゼロで終了します。指摘の重大度は終了コードに影響しません。
+マージベースから head までのコミット済み差分をレビューし、結果を JSON で標準出力に書き出します。空差分では最初のレビューを省略し、`{"findings":[]}` を返します。PR の成果物を作る場合は、元のコメントから関連する変更があれば修正済みかどうかを判定します。実行や検証の失敗時は、標準エラー出力に理由を表示し、非ゼロで終了します。指摘の重大度は終了コードに影響しません。
 
 ### 実装方針
 
@@ -201,7 +213,7 @@ OpenCode ネイティブ設定を使う場合は、`--model` と、必要に応�
 
 ### 信頼境界
 
-信頼できるワークフローの入力と Sentinel のコードを使ってください。レビューでは、削除された行を含む Git の差分を設定したモデルに送信します。照合では、新しい指摘と、行範囲が重なる候補スレッドの先頭コメントを送信します。そのデータを送信してよいプロバイダーを選んでください。認証情報は URL や `providers` に含めず、`LLM_API_KEY`（ネイティブ設定の場合は `api-key` または `SENTINEL_PROVIDER_API_KEY`）で渡してください。
+信頼できるワークフローの入力と Sentinel のコードを使ってください。レビューでは、削除された行を含む Git の差分を設定したモデルに送信します。照合では、新しい指摘と、行範囲が重なる候補スレッドの先頭コメントを送信します。修正済みかどうかの判定では、候補スレッドの先頭コメントと、元のレビュー対象コミットから現在の head までの当該ファイルの差分を送信します。そのデータを送信してよいプロバイダーを選んでください。認証情報は URL や `providers` に含めず、`LLM_API_KEY`（ネイティブ設定の場合は `api-key` または `SENTINEL_PROVIDER_API_KEY`）で渡してください。
 
 `providers` の上限は 64 KiB です。選択したプロバイダーの定義だけを使い、レビュー用 Agent と権限ルールは Sentinel が生成します。`{env:...}` と `{file:...}` による置換には対応しません。普段の OpenCode セッションや認証情報は読み込まず、GitHub トークンは OpenCode に渡しません。
 

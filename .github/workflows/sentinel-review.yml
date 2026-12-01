@@ -61,10 +61,13 @@ jobs:
 
   publish:
     needs: review
-    if: needs.review.outputs.artifact-id != ''
+    if: >-
+      github.server_url == 'https://github.com' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !cancelled()
     runs-on: ubuntu-24.04
     permissions:
-      # Outdated スレッドの Resolve に必要な権限
+      # スレッドの Resolve に必要な権限
       contents: write
       pull-requests: write
     steps:
@@ -75,6 +78,7 @@ jobs:
           path: sentinel
           persist-credentials: false
       - id: result
+        if: needs.review.outputs.artifact-id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.review.outputs.artifact-id }}
@@ -82,5 +86,7 @@ jobs:
       - uses: ./sentinel/publish
         with:
           pr-number: ${{ github.event.pull_request.number }}
-          review-file: ${{ steps.result.outputs.download-path }}/review.json
+          review-file: ${{ steps.result.outputs.download-path != '' && format('{0}/review.json', steps.result.outputs.download-path) || '' }}
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
           github-token: ${{ github.token }}

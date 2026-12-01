@@ -63,7 +63,7 @@ outputs:
     description: Compact JSON findings before publication
     value: ${{ steps.review.outputs.review-json }}
   review-file:
-    description: Absolute path to the review artifact with findings and thread matches
+    description: Absolute path to the review artifact with findings and proposed thread actions
     value: ${{ steps.review.outputs.review-file }}
 
 runs:
