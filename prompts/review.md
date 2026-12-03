@@ -39,12 +39,15 @@ arguments. Once it accepts the review, reply only `Submitted.`
 
 Follow the tool's input schema. Use the unquoted repository-relative path for
 `file`, without the Git diff's `a/` or `b/` prefix. Decode Git's escaped path
-names, including octal escapes for UTF-8 bytes. The publisher handles formatting.
+names, including octal escapes for UTF-8 bytes. The publisher adds the heading
+marker and badge.
 
 - `label`: Select the category and severity using their lowercase codes.
-- `title`: Name the issue in one sentence, without a heading marker.
+- `title`: Name the issue in one line of Markdown, without a heading marker.
 - `description`: Explain what triggers the issue, what in the changed code
-  causes it, and its impact. Include the patch evidence the reader needs.
+  causes it, and its impact in GitHub-flavored Markdown. Include the patch evidence
+  the reader needs. Use inline code for identifiers and close code fences. Avoid
+  raw HTML, user or team mentions, and GitHub `suggestion` fences.
 - `evidence`: Cite the specific code or behavior for machine context. This field
   is not displayed.
 - `suggestion` (optional): Provide the complete raw replacement for one

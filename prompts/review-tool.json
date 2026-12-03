@@ -39,12 +39,12 @@
           "title": {
             "type": "string",
             "minLength": 1,
-            "description": "Name the issue in one plain-text sentence."
+            "description": "Name the issue in one line of Markdown, using inline code for identifiers. Omit the heading marker."
           },
           "description": {
             "type": "string",
             "minLength": 1,
-            "description": "Explain the trigger, cause in the changed code, and impact in plain text. Include the patch evidence a reader needs. Put proposed code only in suggestion."
+            "description": "Use GitHub-flavored Markdown to explain the trigger, cause in the changed code, and impact. Include the patch evidence a reader needs. Avoid raw HTML and mentions. Use only the suggestion field for proposed replacement code."
           },
           "evidence": {
             "type": "string",

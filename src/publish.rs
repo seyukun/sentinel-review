@@ -1,5 +1,4 @@
 use std::{
-    cell::LazyCell,
     collections::{HashMap, HashSet},
     env,
     fmt::Write as _,
@@ -238,15 +237,9 @@ fn plan_matches<'a>(
         };
         let native_suggestion = native_suggestion_range(finding)
             .is_some_and(|range| thread.right_range() == Some(range));
-        let legacy = LazyCell::new(|| legacy_finding_body(finding, native_suggestion));
         if root.body != matched.original_body {
             ensure!(
-                matched.update
-                    && matches_finding_body(
-                        &root.body,
-                        &finding_body(finding, false, native_suggestion),
-                        &legacy,
-                    ),
+                matched.update && root.body == finding_body(finding, false, native_suggestion),
                 "A matched review comment changed; rerun the review to refresh thread matches before publishing."
             );
         } else if matched.update
@@ -256,7 +249,7 @@ fn plan_matches<'a>(
             && (native_suggestion || !root.body.lines().any(|line| line == SUGGESTION_FENCE))
         {
             let body = finding_body(finding, false, native_suggestion);
-            if !matches_finding_body(&root.body, &body, &legacy) {
+            if root.body != body {
                 ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
                 updates.push((root.id.as_str(), body));
             }
@@ -492,14 +485,13 @@ fn build_payload(
             let proposal =
                 native_suggestion_range(finding).filter(|(start, _)| hunk.contains(&start.get()));
             let body = finding_body(finding, false, proposal.is_some());
-            let legacy = LazyCell::new(|| legacy_finding_body(finding, proposal.is_some()));
             // 投稿ジョブ再実行時の同一本文の再投稿防止
             if threads.iter().any(|thread| {
                 thread.overlaps(&finding.file, (line, line))
                     && proposal.is_none_or(|range| thread.right_range() == Some(range))
-                    && thread.root().is_some_and(|root| {
-                        root.sentinel_owned() && matches_finding_body(&root.body, &body, &legacy)
-                    })
+                    && thread
+                        .root()
+                        .is_some_and(|root| root.sentinel_owned() && root.body == body)
             }) {
                 continue;
             }
@@ -578,35 +570,34 @@ fn finding_body(finding: &Finding, include_location: bool, native_suggestion: bo
         if let Some(line) = finding.line {
             write!(location, ":{line}").unwrap();
         }
-        if location.contains(['`', '<', '>']) {
-            write!(body, " · {}", markdown_text(&location)).unwrap();
+        let ticks = location
+            .split(|ch| ch != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        let delimiter = "`".repeat(ticks + 1);
+        let pad = if (location.starts_with([' ', '`']) || location.ends_with([' ', '`']))
+            && !location.bytes().all(|b| b == b' ')
+        {
+            " "
         } else {
-            let pad = if location.starts_with(' ') || location.ends_with(' ') {
-                " "
-            } else {
-                ""
-            };
-            write!(body, " · `{pad}{location}{pad}`").unwrap();
-        }
+            ""
+        };
+        write!(body, " · {delimiter}{pad}{location}{pad}{delimiter}").unwrap();
     }
     let title = finding
         .title
         .replace("\r\n", " ")
         .replace(['\r', '\n'], " ");
-    writeln!(
-        body,
-        "\n\n# {}\n\n{}",
-        markdown_text(&title),
-        markdown_text(&finding.description),
-    )
-    .unwrap();
+    write!(body, "\n\n# {title}\n\n").unwrap();
+    write_prose(&mut body, &finding.description);
     match &finding.suggestion {
         Some(Suggestion::Legacy(text)) => {
-            writeln!(body, "\n**Suggestion:**\n\n{}", markdown_text(text)).unwrap();
+            body.push_str("\n**Suggestion:**\n\n");
+            write_prose(&mut body, text);
         }
         Some(Suggestion::Code(replacement)) => write_suggestion_code(
             &mut body,
-            "\n**Suggestion:**",
             &replacement.code,
             !include_location && native_suggestion,
         ),
@@ -615,183 +606,70 @@ fn finding_body(finding: &Finding, include_location: bool, native_suggestion: bo
     body
 }
 
-fn write_suggestion_code(body: &mut String, label: &str, code: &str, native: bool) {
+fn write_suggestion_code(body: &mut String, code: &str, native: bool) {
     if native {
-        writeln!(body, "{label}\n\n{SUGGESTION_FENCE}").unwrap();
+        writeln!(body, "\n**Suggestion:**\n\n{SUGGESTION_FENCE}").unwrap();
         if !code.is_empty() {
             writeln!(body, "{code}").unwrap();
         }
         body.push_str("```\n");
     } else if !code.is_empty() && displayable_code(code) {
-        writeln!(body, "{label}\n").unwrap();
+        body.push_str("\n**Suggestion:**\n\n");
         for line in code.split('\n') {
             writeln!(body, "    {line}").unwrap();
         }
     }
 }
 
-// 投稿済みのHTML形式との完全一致を確認するためだけに使う。
-fn legacy_finding_body(finding: &Finding, native_suggestion: bool) -> String {
-    let category = &finding.category;
-    let (severity, color) = severity_badge(&finding.severity);
-    let mut body = format!(
-        "{SENTINEL_COMMENT_MARKER}\n\n\
-         <p><img alt=\"{category:?} | {severity}\" \
-         src=\"https://img.shields.io/badge/{category:?}-{severity}-{color}\"></p>\n\n\
-         <h1>{}</h1>\n\
-         <p>{}</p>\n",
-        escape_legacy_html(&finding.title),
-        escape_legacy_html(&finding.description),
-    );
-    match &finding.suggestion {
-        Some(Suggestion::Legacy(text)) => writeln!(
-            body,
-            "<p><strong>Suggestion:</strong><br>{}</p>",
-            escape_legacy_html(text)
-        )
-        .unwrap(),
-        Some(Suggestion::Code(replacement)) => write_suggestion_code(
-            &mut body,
-            "<p><strong>Suggestion:</strong></p>",
-            &replacement.code,
-            native_suggestion,
-        ),
-        _ => {}
-    }
-    body
-}
-
-// HTML形式の見出し2種も、修正案を含む本文全体が一致する場合だけ許容する。
-fn matches_finding_body(
-    existing: &str,
-    rendered: &str,
-    legacy: &LazyCell<String, impl FnOnce() -> String>,
-) -> bool {
-    if existing == rendered || existing == legacy.as_str() {
-        return true;
-    }
-    let (prefix, heading) = legacy.split_once("\n\n<h1>").unwrap();
-    existing
-        .strip_prefix(prefix)
-        .and_then(|legacy| legacy.strip_prefix("\n\n<p><strong>"))
-        .and_then(|legacy| legacy.split_once("</strong></p>\n"))
-        .is_some_and(|parts| heading.split_once("</h1>\n") == Some(parts))
-}
-
-fn escape_legacy_html(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '@' => escaped.push_str("<span>&#64;</span>"),
-            '#' => escaped.push_str("<span>&#35;</span>"),
-            '/' => escaped.push_str("<span>&#47;</span>"),
-            '$' => escaped.push_str("<span>&#36;</span>"),
-            '\r' => {
-                chars.next_if_eq(&'\n');
-                escaped.push_str("<br>");
-            }
-            '\n' => escaped.push_str("<br>"),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
-// 段落を残し、モデルの本文をMarkdownの構文やGitHubの自動変換から分離する。
-fn markdown_text(text: &str) -> String {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut escaped = String::with_capacity(text.len());
-    let mut blank_line = false;
-    for line in text.split('\n') {
-        let line = line.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control());
-        if line.is_empty() {
-            blank_line = true;
-            continue;
-        }
-        if !escaped.is_empty() {
-            escaped.push('\n');
-            if blank_line {
-                escaped.push('\n');
-            }
-        }
-        blank_line = false;
-        let ordered_marker = line.bytes().take_while(u8::is_ascii_digit).count();
-        let mut chars = line.char_indices();
-        while let Some((i, ch)) = chars.next() {
-            let rest = &line[i..];
-            // GitHubは通常のエスケープ後も数式やコミットSHAを解釈する。
-            let code_len = match ch {
-                '$' => rest.bytes().take_while(|&b| b == b'$').count(),
-                ch if ch.is_ascii_hexdigit()
-                    && (i == 0 || !line.as_bytes()[i - 1].is_ascii_alphanumeric()) =>
-                {
-                    let word_end = rest.find(|ch: char| !ch.is_ascii_alphanumeric());
-                    let word = &rest[..word_end.unwrap_or(rest.len())];
-                    if word.len() >= 7 && word.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        word.len()
-                    } else {
-                        0
-                    }
-                }
-                _ => 0,
-            };
-            if code_len > 0 {
-                if escaped.ends_with('`') {
-                    escaped.push('\u{200b}');
-                }
-                write!(escaped, "`{}`", &rest[..code_len]).unwrap();
-                for _ in 1..code_len {
-                    chars.next();
-                }
+// Reserve GitHub's suggestion fence language for structured replacements.
+// shortcut: Scan fence-like lines even inside literal examples; use a GFM parser if those examples must be preserved.
+fn write_prose(body: &mut String, text: &str) {
+    for line in text.split_inclusive(['\r', '\n']) {
+        let mut fence = line;
+        loop {
+            fence = fence.trim_start_matches([' ', '\t']);
+            if let Some(rest) = fence.strip_prefix('>') {
+                fence = rest;
                 continue;
             }
-            match ch {
-                '&' => escaped.push_str("&amp;"),
-                '<' => escaped.push_str("&lt;"),
-                '>' => escaped.push_str("&gt;"),
-                '`' => escaped.push_str("&#96;"),
-                '@' | '#' => {
-                    escaped.push(ch);
-                    escaped.push('\u{200b}');
-                }
-                ':' if rest.starts_with("://") => escaped.push_str("\\:"),
-                ':' if starts_emoji(&rest[1..]) => escaped.push_str(":\u{200b}"),
-                '-' if i >= 2
-                    && line.as_bytes()[i - 2..i].eq_ignore_ascii_case(b"gh")
-                    && line.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit) =>
-                {
-                    escaped.push_str("-\u{200b}");
-                }
-                '.' if i >= 3 && line.as_bytes()[i - 3..i].eq_ignore_ascii_case(b"www") => {
-                    escaped.push_str("\\.");
-                }
-                ch if ch.is_control() => escaped.push(' '),
-                ch => {
-                    if matches!(ch, '\\' | '*' | '_' | '[' | ']' | '~' | '|')
-                        || (i == 0 && matches!(ch, '-' | '+' | '='))
-                        || (ordered_marker > 0 && i == ordered_marker && matches!(ch, '.' | ')'))
-                    {
-                        escaped.push('\\');
-                    }
-                    escaped.push(ch);
-                }
-            }
+            let digits = fence.bytes().take_while(u8::is_ascii_digit).count();
+            let rest = if (1..=9).contains(&digits) {
+                fence[digits..].strip_prefix(['.', ')'])
+            } else {
+                fence.strip_prefix(['-', '+', '*'])
+            };
+            let Some(rest) = rest.filter(|rest| rest.starts_with([' ', '\t'])) else {
+                break;
+            };
+            fence = rest;
+        }
+
+        let Some(marker @ ('`' | '~')) = fence.chars().next() else {
+            body.push_str(line);
+            continue;
+        };
+        let info = fence.trim_start_matches(marker);
+        if fence.len() - info.len() < 3 || (marker == '`' && info.contains('`')) {
+            body.push_str(line);
+            continue;
+        }
+        let info = info.trim_start();
+        let tag = info.split_whitespace().next().unwrap_or("");
+        let name = tag.split([':', '&', '\\']).next().unwrap();
+        // Encoded info can decode to the reserved language or to a separator after it.
+        let ambiguous = tag[name.len()..].starts_with(['&', '\\'])
+            && "suggestion"
+                .get(..name.len())
+                .is_some_and(|prefix| name.eq_ignore_ascii_case(prefix));
+        if name.eq_ignore_ascii_case("suggestion") || ambiguous {
+            body.push_str(&line[..line.len() - info.len()]);
+            body.push_str("text");
+            body.push_str(&info[tag.len()..]);
+        } else {
+            body.push_str(line);
         }
     }
-    escaped
-}
-
-// 絵文字の短縮名には、画像に展開されるものもある。
-fn starts_emoji(after_colon: &str) -> bool {
-    let name = after_colon
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || b"_+-".contains(b))
-        .count();
-    name > 0 && after_colon.as_bytes().get(name) == Some(&b':')
+    body.push('\n');
 }
 
 #[cfg(test)]
@@ -947,24 +825,6 @@ mod tests {
         artifact
     }
 
-    fn with_legacy_title(body: &str) -> String {
-        body.replacen(
-            "\n<h1>Issue title</h1>\n",
-            "\n<p><strong>Issue title</strong></p>\n",
-            1,
-        )
-    }
-
-    fn old_html(suggestion: &str) -> String {
-        format!(
-            "{SENTINEL_COMMENT_MARKER}\n\n\
-             <p><img alt=\"Bug | High\" src=\"https://img.shields.io/badge/Bug-High-red\"></p>\n\n\
-             <h1>Issue title</h1>\n<p>Observed behavior</p>\n{suggestion}"
-        )
-    }
-
-    const OLD_PROSE: &str = "<p><strong>Suggestion:</strong><br>Suggested change</p>\n";
-
     // 比較済み指摘の除外と同じ行の別指摘の保持
     #[test]
     fn does_not_repost_a_match_or_hide_a_distinct_issue() {
@@ -1001,8 +861,6 @@ mod tests {
         let old_body = format!("{SENTINEL_COMMENT_MARKER}\n\nThe original report");
         let artifact = matched_artifact(&old_body, true);
         let desired = finding_body(&artifact.review.findings[0], false, false);
-        let html = old_html(OLD_PROSE);
-        let legacy_desired = with_legacy_title(&html);
         let original = thread(&old_body);
         let threads = [ReviewThread::deserialize(&original).unwrap()];
         let plan = plan_matches(&artifact, &threads).unwrap();
@@ -1016,29 +874,20 @@ mod tests {
         let mut foreign = original;
         foreign["comments"]["nodes"][0]["author"]["__typename"] = json!("User");
         foreign["comments"]["nodes"][0]["viewerDidAuthor"] = json!(false);
-        for data in [
-            resolved,
-            replied,
-            foreign,
-            thread(&desired),
-            thread(&html),
-            thread(&legacy_desired),
-        ] {
+        for data in [resolved, replied, foreign, thread(&desired)] {
             let threads = [ReviewThread::deserialize(&data).unwrap()];
             let plan = plan_matches(&artifact, &threads).unwrap();
             assert!(plan.new_findings.is_empty());
             assert!(plan.updates.is_empty());
         }
-        for body in [&desired, &html, &legacy_desired] {
-            let already_current = matched_artifact(body, true);
-            let threads = [ReviewThread::deserialize(thread(body)).unwrap()];
-            assert!(
-                plan_matches(&already_current, &threads)
-                    .unwrap()
-                    .updates
-                    .is_empty()
-            );
-        }
+        let already_current = matched_artifact(&desired, true);
+        let threads = [ReviewThread::deserialize(thread(&desired)).unwrap()];
+        assert!(
+            plan_matches(&already_current, &threads)
+                .unwrap()
+                .updates
+                .is_empty()
+        );
     }
 
     // 比較後の本文変更と古い位置の区別
@@ -1106,7 +955,6 @@ mod tests {
         let artifact = artifact(vec![finding("file", Some(1))]);
         let plan = plan_matches(&artifact, &[]).unwrap();
         let body = finding_body(plan.new_findings[0], false, false);
-        let html = old_html(OLD_PROSE);
         let inline = [vec![pull_file("file", Some("@@ -1 +1 @@\n-old\n+new"))]];
         let owned = thread(&body);
         let mut resolved = owned.clone();
@@ -1120,10 +968,8 @@ mod tests {
         other_line["line"] = json!(2);
         for (data, files, posts) in [
             (owned.clone(), inline.as_slice(), false),
-            (thread(&html), inline.as_slice(), false),
-            (thread(&with_legacy_title(&html)), inline.as_slice(), false),
             (
-                thread(&html.replace("Suggested change", "Other change")),
+                thread(&body.replace("Suggested change", "Other change")),
                 inline.as_slice(),
                 true,
             ),
@@ -1336,26 +1182,29 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_native_bodies_only_on_the_same_range() {
-        let finding = code_finding("file", Some(3), Some(1), "<h1>Heading</h1>");
-        let body = finding_body(&finding, false, true);
-        let html = old_html(
-            "<p><strong>Suggestion:</strong></p>\n\n```suggestion\n<h1>Heading</h1>\n```\n",
-        );
-        let legacy = with_legacy_title(&html);
-        let changed = legacy.replace("<h1>Heading</h1>", "<p><strong>Heading</strong></p>");
+    fn deduplicates_and_replays_exact_native_bodies_on_the_same_range() {
+        let mut artifact = matched_artifact("The previous report", true);
+        artifact.review.findings[0] = code_finding("file", Some(3), Some(1), "use_value();");
+        let finding = &artifact.review.findings[0];
+        let body = finding_body(finding, false, true);
+        let changed = body.replace("use_value();", "use_other_value();");
         let files = [vec![pull_file("file", Some(TWO_HUNKS))]];
         for (body, start, end, posts) in [
             (&body, 1, 3, false),
-            (&html, 1, 3, false),
-            (&legacy, 1, 3, false),
             (&changed, 1, 3, true),
-            (&legacy, 2, 3, true),
+            (&body, 2, 3, true),
             (&body, 1, 4, true),
         ] {
             let threads = [ReviewThread::deserialize(ranged_thread(body, start, end)).unwrap()];
-            let payload = build_payload("head", &[&finding], &files, &threads).unwrap();
+            let payload = build_payload(&artifact.head, &[finding], &files, &threads).unwrap();
             assert_eq!(payload.is_some(), posts);
+            let plan = plan_matches(&artifact, &threads);
+            if posts {
+                assert!(plan.is_err());
+            } else {
+                let plan = plan.unwrap();
+                assert!(plan.new_findings.is_empty() && plan.updates.is_empty());
+            }
         }
     }
 
@@ -1485,33 +1334,34 @@ mod tests {
         }
     }
 
-    // 本文のメンション、参照、HTML、数式をリテラルとして表示する。
     #[test]
-    fn payloads_pin_the_commit_and_keep_model_text_literal() {
-        let path = "src/a`\r\nb\"\\&<@owner>.rs";
+    fn payloads_pin_the_commit_and_preserve_github_markdown() {
+        let path = " src/a``\r\nb\"\\&<@owner>\t.rs";
+        let description = concat!(
+            "`foo` returns **an error**. See [docs][ref], #42 and @owner.  \r\n",
+            "  This line belongs to the same paragraph.\r\n\r\n",
+            "1. First\n   - Nested\n\n",
+            "> A note with *emphasis*.\n\n",
+            "    indented();\n\n",
+            "```rust\n\tlet raw = \"`<&>`\";\n```\n\n",
+            "[ref]: https://example.com/docs",
+        );
+        let legacy = "Use `foo` and **handle the error**.";
         let mut finding = finding(path, Some(1));
         finding.category = Category::Other;
         finding.severity = Severity::Low;
-        finding.title = "```\r# fake heading\r\n@someone & </h1>".to_owned();
-        finding.description =
-            "![image](https://github.com/owner/repo/pull/1)\n<script>\n</details>\n\n::error::not a command"
-                .to_owned();
-        finding.suggestion = Some(Suggestion::Legacy("$(echo hi)\n#42 '$x$'".to_owned()));
+        finding.title =
+            "Use `foo`\r\nwith *care*\r(see [docs](https://example.com))\nfor #42".to_owned();
+        finding.description = description.to_owned();
+        finding.suggestion = Some(Suggestion::Legacy(legacy.to_owned()));
         let artifact = artifact(vec![finding]);
         let artifact = ReviewArtifact::parse(&serde_json::to_string(&artifact).unwrap()).unwrap();
         let files = [vec![pull_file(path, Some("@@ -1 +1 @@\n-before\n+after"))]];
         let payload: Value =
             serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
-        let title = concat!(
-            "&#96;&#96;&#96; #\u{200b} fake heading @\u{200b}someone",
-            " &amp; &lt;/h1&gt;",
-        );
+        let title = "Use `foo` with *care* (see [docs](https://example.com)) for #42";
         let badge = "![Other | Low](https://img.shields.io/badge/Other-Low-green)";
-        let text = concat!(
-            "!\\[image\\](https\\://github.com/owner/repo/pull/1)\n&lt;script&gt;",
-            "\n&lt;/details&gt;\n\n::\u{200b}error::not a command\n\n",
-            "**Suggestion:**\n\n`$`(echo hi)\n#\u{200b}42 '`$`x`$`'\n",
-        );
+        let text = format!("# {title}\n\n{description}\n\n**Suggestion:**\n\n{legacy}\n");
         assert_eq!(
             payload,
             json!({
@@ -1520,7 +1370,7 @@ mod tests {
                 "body": "## Sentinel Review\n\nFindings: 1 · 1 inline · 0 in summary\n",
                 "comments": [{
                     "path": path, "line": 1, "side": "RIGHT",
-                    "body": format!("{SENTINEL_COMMENT_MARKER}\n\n{badge}\n\n# {title}\n\n{text}")
+                    "body": format!("{SENTINEL_COMMENT_MARKER}\n\n{badge}\n\n{text}")
                 }]
             })
         );
@@ -1531,27 +1381,55 @@ mod tests {
             payload["body"],
             format!(
                 "## Sentinel Review\n\nFindings: 1 · 0 inline · 1 in summary\n\n\
-                 {badge} · src/a&#96; b\"\\\\&amp;&lt;@\u{200b}owner&gt;.rs:1\n\n# {title}\n\n{text}"
+                 {badge} · ```  src/a`` b\"\\&<@owner> .rs:1 ```\n\n{text}"
             ),
         );
     }
 
     #[test]
-    fn escapes_github_autolinks_math_and_block_syntax_in_prose() {
-        assert_eq!(
-            markdown_text(concat!(
-                "\r\n\0\nFirst paragraph.\r\n\r\n",
-                "    \tIndented, not code.\r\n1. Not a list\n> Not a quote\n---\n",
-                "https://example.com www.example.com a@example.com GH-1 :octocat:\n",
-                "`$x$` $$y$$ $e83c516$ &#64;octocat\n\0\r\n",
-            )),
-            concat!(
-                "First paragraph.\n\n",
-                "Indented, not code.\n1\\. Not a list\n&gt; Not a quote\n\\---\n",
-                "https\\://example.com www\\.example.com a@\u{200b}example.com GH-\u{200b}1 :\u{200b}octocat:\n",
-                "&#96;`$`x`$`&#96; `$$`y`$$` `$`\u{200b}`e83c516`\u{200b}`$` &amp;#\u{200b}64;octocat",
-            ),
+    fn keeps_prose_fences_separate_from_validated_suggestions() {
+        let description = concat!(
+            "```suggestion``` is inline code.\n\n",
+            "```suggestion\nunverified();\n```\n\n",
+            "> 1. ~~~~ SuGgEsTiOn:-1+1\tmetadata\r\n>    quoted();\r\n>    ~~~~\r\n\r\n",
+            "- ```sugges&#116;ion\r  entity();\r  ```",
         );
+        let expected = concat!(
+            "```suggestion``` is inline code.\n\n",
+            "```text\nunverified();\n```\n\n",
+            "> 1. ~~~~ text\tmetadata\r\n>    quoted();\r\n>    ~~~~\r\n\r\n",
+            "- ```text\r  entity();\r  ```",
+        );
+        let mut finding = finding("file", Some(3));
+        finding.title = "Issue title\r\n```suggestion\rnot_a_fence()\n```".to_owned();
+        finding.description = description.to_owned();
+        finding.suggestion = Some(Suggestion::Legacy(
+            "```\\suggestion\nlegacy();\n```".to_owned(),
+        ));
+        let mut artifact = artifact(vec![finding]);
+        let files = [vec![pull_file("file", Some(TWO_HUNKS))]];
+        let payload: Value =
+            serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
+        let comment = &payload["comments"][0];
+        assert_eq!(comment["line"], 3);
+        assert!(comment.get("start_line").is_none() && comment.get("start_side").is_none());
+        assert!(comment["body"].as_str().unwrap().ends_with(&format!(
+            "\n\n# Issue title ```suggestion not_a_fence() ```\n\n{expected}\n\n\
+             **Suggestion:**\n\n```text\nlegacy();\n```\n"
+        )));
+
+        artifact.review.findings[0].suggestion = Some(Suggestion::Code(Replacement {
+            code: "    use_value();".to_owned(),
+            start_line: NonZeroU64::new(1),
+        }));
+        let payload: Value =
+            serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
+        let comment = &payload["comments"][0];
+        assert_eq!(comment["start_line"], 1);
+        assert_eq!(comment["start_side"], "RIGHT");
+        assert!(comment["body"].as_str().unwrap().ends_with(&format!(
+            "\n\n{expected}\n\n**Suggestion:**\n\n{SUGGESTION_FENCE}\n    use_value();\n```\n"
+        )));
     }
 
     // 重要度ごとの表示名と配色
