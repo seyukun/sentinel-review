@@ -21,7 +21,7 @@ use crate::{
         valid_repository,
     },
     process::capture,
-    review::{Finding, ReviewArtifact, Severity, Suggestion},
+    review::{Category, Finding, ReviewArtifact, Severity, Suggestion},
 };
 
 // 成果物、API応答、投稿本文の上限
@@ -30,6 +30,7 @@ const FILES_LIMIT: usize = 16 * 1024 * 1024;
 const BODY_LIMIT: usize = 60 * 1024;
 const INLINE_LIMIT: usize = 50;
 const SUGGESTION_FENCE: &str = "```suggestion";
+const BADGE_URL: &str = "https://img.shields.io/badge";
 const STALE_REVIEW: &str =
     "Skipping Sentinel Review: the pull request is closed or the reviewed commits changed.";
 
@@ -240,7 +241,11 @@ fn plan_matches<'a>(
         if root.body != matched.original_body {
             ensure!(
                 matched.update
-                    && same_finding_body(&root.body, &finding_body(finding, native_suggestion)),
+                    && same_finding_body(
+                        &root.body,
+                        &finding_body(finding, native_suggestion),
+                        finding,
+                    ),
                 "A matched review comment changed; rerun the review to refresh thread matches before publishing."
             );
         } else if matched.update
@@ -250,7 +255,7 @@ fn plan_matches<'a>(
             && (native_suggestion || !root.body.lines().any(|line| line == SUGGESTION_FENCE))
         {
             let body = finding_body(finding, native_suggestion);
-            if !same_finding_body(&root.body, &body) {
+            if !same_finding_body(&root.body, &body, finding) {
                 ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
                 updates.push((root.id.as_str(), body));
             }
@@ -472,7 +477,7 @@ fn build_payload(
     }
 
     let mut comments = Vec::new();
-    let mut counts = BTreeMap::<_, [usize; 5]>::new();
+    let mut counts = BTreeMap::<_, [usize; SEVERITY_BADGES.len()]>::new();
     for &finding in findings {
         if let Some(line) = finding.line
             && let Some(Some(ranges)) = right_lines.get(finding.file.as_str())
@@ -486,7 +491,7 @@ fn build_payload(
                 thread.overlaps(&finding.file, (line, line))
                     && proposal.is_none_or(|range| thread.right_range() == Some(range))
                     && thread.root().is_some_and(|root| {
-                        root.sentinel_owned() && same_finding_body(&root.body, &body)
+                        root.sentinel_owned() && same_finding_body(&root.body, &body, finding)
                     })
             }) {
                 continue;
@@ -506,62 +511,112 @@ fn build_payload(
                 });
             }
         }
-        let severity = match finding.severity {
-            Severity::Critical => 0,
-            Severity::High => 1,
-            Severity::Medium => 2,
-            Severity::Low => 3,
-            Severity::Info => 4,
-        };
-        counts.entry(format!("{:?}", finding.category)).or_default()[severity] += 1;
+        let severity = severity_index(&finding.severity);
+        counts.entry(category_tag(&finding.category)).or_default()[severity] += 1;
     }
     if counts.is_empty() {
         return Ok(None);
     }
-    let mut body = "## Sentinel Review\n\n\
-                    | Tag | Critical | High | Medium | Low | Info |\n\
-                    | --- | --- | --- | --- | --- | --- |\n"
-        .to_owned();
-    for (tag, [critical, high, medium, low, info]) in counts {
-        writeln!(
-            body,
-            "| {tag} | {critical} | {high} | {medium} | {low} | {info} |"
-        )
-        .unwrap();
-    }
     serde_json::to_vec(&Submission {
         commit_id: head,
         event: "COMMENT",
-        body,
+        body: overview_body(counts),
         comments,
     })
     .map(Some)
     .map_err(|_| anyhow!("could not encode the review payload"))
 }
 
-fn severity_badge(severity: &Severity) -> (&'static str, &'static str) {
+// (Label, color, legacy color) in count-column order.
+const SEVERITY_BADGES: [(&str, &str, &str); 5] = [
+    ("Critical", "b42318", "darkred"),
+    ("High", "red", "red"),
+    ("Medium", "806000", "orange"),
+    ("Low", "1d4ed8", "green"),
+    ("Info", "57606a", "blue"),
+];
+
+fn severity_index(severity: &Severity) -> usize {
     match severity {
-        Severity::Critical => ("Critical", "darkred"),
-        Severity::High => ("High", "red"),
-        Severity::Medium => ("Medium", "orange"),
-        Severity::Low => ("Low", "green"),
-        Severity::Info => ("Info", "blue"),
+        Severity::Critical => 0,
+        Severity::High => 1,
+        Severity::Medium => 2,
+        Severity::Low => 3,
+        Severity::Info => 4,
     }
+}
+
+fn category_tag(category: &Category) -> (&'static str, &'static str) {
+    match category {
+        Category::Bug => ("Bug", "🐛"),
+        Category::Security => ("Security", "🔒"),
+        Category::Performance => ("Performance", "⚡"),
+        Category::Design => ("Design", "📐"),
+        Category::Maintainability => ("Maintainability", "🛠️"),
+        Category::Readability => ("Readability", "📖"),
+        Category::Test => ("Test", "🧪"),
+        Category::Style => ("Style", "🎨"),
+        Category::Other => ("Other", "📎"),
+    }
+}
+
+fn overview_body(counts: BTreeMap<(&str, &str), [usize; SEVERITY_BADGES.len()]>) -> String {
+    let mut body = "## Sentinel Review\n\n| 🏷️ Tag |".to_owned();
+    for (label, color, _) in SEVERITY_BADGES {
+        write!(
+            body,
+            " ![{label}]({BADGE_URL}/{label}-{color}?style=flat-square) |"
+        )
+        .unwrap();
+    }
+    body.push_str("\n| --- |");
+    for _ in SEVERITY_BADGES {
+        body.push_str(" ---: |");
+    }
+    body.push('\n');
+
+    let mut totals = [0; SEVERITY_BADGES.len()];
+    for ((tag, emoji), row) in counts {
+        for (total, count) in totals.iter_mut().zip(row) {
+            *total += count;
+        }
+        write_count_row(&mut body, &format!("{emoji} {tag}"), row);
+    }
+    let total = totals.iter().sum::<usize>();
+    write_count_row(&mut body, &format!("**Total ({total})**"), totals);
+    body
+}
+
+fn write_count_row(body: &mut String, tag: &str, counts: [usize; SEVERITY_BADGES.len()]) {
+    write!(body, "| {tag} |").unwrap();
+    for (index, count) in counts.into_iter().enumerate() {
+        match count {
+            0 => body.push_str(" — |"),
+            _ if index <= severity_index(&Severity::High) => {
+                write!(body, " **{count}** |").unwrap()
+            }
+            _ => write!(body, " {count} |").unwrap(),
+        }
+    }
+    body.push('\n');
 }
 
 // 指摘本文をMarkdownで表示する。
 fn finding_body(finding: &Finding, native_suggestion: bool) -> String {
-    let category = &finding.category;
-    let (severity, color) = severity_badge(&finding.severity);
+    let (tag, emoji) = category_tag(&finding.category);
+    let (severity, color, _) = SEVERITY_BADGES[severity_index(&finding.severity)];
     let title = finding
         .title
         .replace("\r\n", " ")
         .replace(['\r', '\n'], " ");
     let mut body = format!(
-        "{SENTINEL_COMMENT_MARKER}\n\n\
-         ![{category:?} | {severity}](https://img.shields.io/badge/{category:?}-{severity}-{color})\n\n\
-         ## {title}\n\n"
+        "{SENTINEL_COMMENT_MARKER}\n\n## {title}\n\n\
+         ![{emoji} {tag} | {severity}]({BADGE_URL}/"
     );
+    for byte in emoji.bytes() {
+        write!(body, "%{byte:02X}").unwrap();
+    }
+    write!(body, "%20{tag}-{severity}-{color})\n\n").unwrap();
     write_prose(&mut body, &finding.description);
     match &finding.suggestion {
         Some(Suggestion::Legacy(text)) => {
@@ -576,18 +631,35 @@ fn finding_body(finding: &Finding, native_suggestion: bool) -> String {
     body
 }
 
-// 旧版のMarkdownとはタイトルの見出し記号だけを読み替えて比較する。
-fn same_finding_body(existing: &str, generated: &str) -> bool {
+// 既知の表示差だけを許し、説明文と修正案はそのまま比較する。
+fn same_finding_body(existing: &str, generated: &str, finding: &Finding) -> bool {
     if existing == generated {
         return true;
     }
-    let Some((prefix, rest)) = generated.split_once("\n\n## ") else {
+    let mut generated = generated.splitn(4, "\n\n").skip(1);
+    let (Some(heading), Some(badge), Some(prose)) =
+        (generated.next(), generated.next(), generated.next())
+    else {
         return false;
     };
-    existing
-        .strip_prefix(prefix)
-        .and_then(|body| body.strip_prefix("\n\n# "))
-        == Some(rest)
+    let mut existing = existing.splitn(4, "\n\n");
+    let (Some(SENTINEL_COMMENT_MARKER), Some(first), Some(second)) =
+        (existing.next(), existing.next(), existing.next())
+    else {
+        return false;
+    };
+    if existing.next() != Some(prose) {
+        return false;
+    }
+    let h1 = heading.strip_prefix('#');
+    if h1 == Some(first) {
+        return second == badge;
+    }
+
+    let (tag, _) = category_tag(&finding.category);
+    let (severity, _, legacy_color) = SEVERITY_BADGES[severity_index(&finding.severity)];
+    (second == heading || h1 == Some(second))
+        && first == format!("![{tag} | {severity}]({BADGE_URL}/{tag}-{severity}-{legacy_color})")
 }
 
 fn write_suggestion_code(body: &mut String, code: &str, native: bool) {
@@ -661,13 +733,21 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::review::{Category, Replacement, Review, ThreadMatch, ThreadResolution};
+    use crate::review::{Replacement, Review, ThreadMatch, ThreadResolution};
 
     const OVERVIEW_HEADER: &str = concat!(
         "## Sentinel Review\n\n",
-        "| Tag | Critical | High | Medium | Low | Info |\n",
-        "| --- | --- | --- | --- | --- | --- |\n",
+        "| 🏷️ Tag | ![Critical](https://img.shields.io/badge/Critical-b42318?style=flat-square) |",
+        " ![High](https://img.shields.io/badge/High-red?style=flat-square) |",
+        " ![Medium](https://img.shields.io/badge/Medium-806000?style=flat-square) |",
+        " ![Low](https://img.shields.io/badge/Low-1d4ed8?style=flat-square) |",
+        " ![Info](https://img.shields.io/badge/Info-57606a?style=flat-square) |\n",
+        "| --- | ---: | ---: | ---: | ---: | ---: |\n",
     );
+    const BUG_HIGH_COUNTS: &str = "| 🐛 Bug | — | **1** | — | — | — |\n\
+                                   | **Total (1)** | — | **1** | — | — | — |\n";
+    const BUG_HIGH_BADGE: &str =
+        "![🐛 Bug | High](https://img.shields.io/badge/%F0%9F%90%9B%20Bug-High-red)";
 
     // レビュー成果物のテストデータ
     fn artifact(findings: Vec<Finding>) -> ReviewArtifact {
@@ -842,7 +922,7 @@ mod tests {
         let payload: Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(
             payload["body"],
-            format!("{OVERVIEW_HEADER}| Bug | 0 | 1 | 0 | 0 | 0 |\n")
+            format!("{OVERVIEW_HEADER}{BUG_HIGH_COUNTS}")
         );
         assert_eq!(payload["comments"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -1007,7 +1087,12 @@ mod tests {
             let (text, block) = body
                 .split_once("**Suggestion:**\n\n```suggestion\n")
                 .unwrap();
-            assert!(text.ends_with("\n\n## Issue title\n\nObserved behavior\n\n"));
+            assert_eq!(
+                text,
+                format!(
+                    "{SENTINEL_COMMENT_MARKER}\n\n## Issue title\n\n{BUG_HIGH_BADGE}\n\nObserved behavior\n\n"
+                )
+            );
             let contents = block.strip_suffix("```\n").unwrap();
             if code.is_empty() {
                 assert_eq!(contents, "");
@@ -1034,7 +1119,7 @@ mod tests {
                 serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
             assert_eq!(
                 payload["body"],
-                format!("{OVERVIEW_HEADER}| Bug | 0 | 1 | 0 | 0 | 0 |\n")
+                format!("{OVERVIEW_HEADER}{BUG_HIGH_COUNTS}")
             );
             let comments = payload["comments"].as_array().unwrap();
             if inline {
@@ -1169,27 +1254,41 @@ mod tests {
     fn deduplicates_and_replays_exact_native_bodies_on_the_same_range() {
         let mut artifact = matched_artifact("The previous report", true);
         artifact.review.findings[0] = code_finding("file", Some(3), Some(1), "use_value();");
+        artifact.review.findings[0].severity = Severity::Medium;
         artifact.review.findings[0].description =
             "Observed behavior\n\n## Details\nMore text".to_owned();
         let finding = &artifact.review.findings[0];
         let body = finding_body(finding, true);
         let h1 = body.replacen("\n\n## ", "\n\n# ", 1);
-        let changed_suggestion = h1.replace("use_value();", "use_other_value();");
-        let changed_description = h1.replace("## Details", "# Details");
-        let changed_marker = h1.replace(SENTINEL_COMMENT_MARKER, "<!-- different -->");
+        let legacy_h2 = format!(
+            "{SENTINEL_COMMENT_MARKER}\n\n\
+             ![Bug | Medium](https://img.shields.io/badge/Bug-Medium-orange)\n\n\
+             ## Issue title\n\nObserved behavior\n\n## Details\nMore text\n\n\
+             **Suggestion:**\n\n```suggestion\nuse_value();\n```\n"
+        );
+        let legacy_h1 = legacy_h2.replacen("\n\n## ", "\n\n# ", 1);
+        let changed_title = legacy_h1.replace("Issue title", "Other issue");
+        let changed_description = legacy_h1.replace("## Details", "# Details");
+        let changed_suggestion = legacy_h1.replace("use_value();", "use_other_value();");
+        let changed_badge = legacy_h1.replace("Bug-Medium-orange", "Bug-Medium-806000");
+        let changed_marker = legacy_h1.replace(SENTINEL_COMMENT_MARKER, "<!-- different -->");
         let files = [vec![pull_file("file", Some(TWO_HUNKS))]];
         for (body, start, end, posts) in [
             (&body, 1, 3, false),
             (&h1, 1, 3, false),
-            (&changed_suggestion, 1, 3, true),
+            (&legacy_h2, 1, 3, false),
+            (&legacy_h1, 1, 3, false),
+            (&changed_title, 1, 3, true),
             (&changed_description, 1, 3, true),
+            (&changed_suggestion, 1, 3, true),
+            (&changed_badge, 1, 3, true),
             (&changed_marker, 1, 3, true),
-            (&h1, 2, 3, true),
-            (&body, 1, 4, true),
+            (&legacy_h1, 2, 3, true),
+            (&legacy_h2, 1, 4, true),
         ] {
             let threads = [ReviewThread::deserialize(ranged_thread(body, start, end)).unwrap()];
             let payload = build_payload(&artifact.head, &[finding], &files, &threads).unwrap();
-            assert_eq!(payload.is_some(), posts);
+            assert_eq!(payload.is_some(), posts, "{start}..={end}: {body}");
             let plan = plan_matches(&artifact, &threads);
             if posts {
                 assert!(plan.is_err());
@@ -1197,6 +1296,12 @@ mod tests {
                 let plan = plan.unwrap();
                 assert!(plan.new_findings.is_empty() && plan.updates.is_empty());
             }
+        }
+        for body in [legacy_h1, legacy_h2] {
+            let threads = [ReviewThread::deserialize(ranged_thread(&body, 1, 3)).unwrap()];
+            artifact.thread_matches[0].original_body = body;
+            let plan = plan_matches(&artifact, &threads).unwrap();
+            assert!(plan.new_findings.is_empty() && plan.updates.is_empty());
         }
     }
 
@@ -1305,21 +1410,19 @@ mod tests {
         assert_eq!(payload["comments"][0]["side"], "RIGHT");
         assert_eq!(
             payload["comments"][0]["body"],
-            concat!(
-                "<!-- sentinel-review:v1 -->\n\n",
-                "![Bug | High](https://img.shields.io/badge/Bug-High-red)\n\n",
-                "## Issue title\n\n",
-                "Observed behavior\n\n",
-                "**Suggestion:**\n\nSuggested change\n",
+            format!(
+                "<!-- sentinel-review:v1 -->\n\n## Issue title\n\n{BUG_HIGH_BADGE}\n\n\
+                 Observed behavior\n\n**Suggestion:**\n\nSuggested change\n"
             ),
         );
         assert_eq!(
             payload["body"],
             format!(
                 "{OVERVIEW_HEADER}\
-                 | Bug | 0 | 7 | 0 | 0 | 0 |\n\
-                 | Maintainability | 0 | 0 | 0 | 0 | 1 |\n\
-                 | Security | 1 | 0 | 0 | 0 | 0 |\n"
+                 | 🐛 Bug | — | **7** | — | — | — |\n\
+                 | 🛠️ Maintainability | — | — | — | — | 1 |\n\
+                 | 🔒 Security | **1** | — | — | — | — |\n\
+                 | **Total (9)** | **1** | **7** | — | — | 1 |\n"
             ),
         );
     }
@@ -1350,9 +1453,13 @@ mod tests {
         let payload: Value =
             serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
         let title = "Use `foo` with *care* (see [docs](https://example.com)) for #42";
-        let badge = "![Other | Low](https://img.shields.io/badge/Other-Low-green)";
-        let text = format!("## {title}\n\n{description}\n\n**Suggestion:**\n\n{legacy}\n");
-        let overview = format!("{OVERVIEW_HEADER}| Other | 0 | 0 | 0 | 1 | 0 |\n");
+        let badge =
+            "![📎 Other | Low](https://img.shields.io/badge/%F0%9F%93%8E%20Other-Low-1d4ed8)";
+        let overview = format!(
+            "{OVERVIEW_HEADER}\
+             | 📎 Other | — | — | — | 1 | — |\n\
+             | **Total (1)** | — | — | — | 1 | — |\n"
+        );
         assert_eq!(
             payload,
             json!({
@@ -1361,7 +1468,10 @@ mod tests {
                 "body": overview,
                 "comments": [{
                     "path": path, "line": 1, "side": "RIGHT",
-                    "body": format!("{SENTINEL_COMMENT_MARKER}\n\n{badge}\n\n{text}")
+                    "body": format!(
+                        "{SENTINEL_COMMENT_MARKER}\n\n## {title}\n\n{badge}\n\n\
+                         {description}\n\n**Suggestion:**\n\n{legacy}\n"
+                    )
                 }]
             })
         );
@@ -1399,7 +1509,7 @@ mod tests {
         assert_eq!(comment["line"], 3);
         assert!(comment.get("start_line").is_none() && comment.get("start_side").is_none());
         assert!(comment["body"].as_str().unwrap().ends_with(&format!(
-            "\n\n## Issue title ```suggestion not_a_fence() ```\n\n{expected}\n\n\
+            "\n\n## Issue title ```suggestion not_a_fence() ```\n\n{BUG_HIGH_BADGE}\n\n{expected}\n\n\
              **Suggestion:**\n\n```text\nlegacy();\n```\n"
         )));
 
@@ -1417,23 +1527,30 @@ mod tests {
         )));
     }
 
-    // 重要度ごとの表示名と配色
+    // 新旧の重要度バッジの表示名と配色
     #[test]
     fn renders_color_coded_severity_badges() {
         let mut finding = finding("file", None);
         finding.category = Category::Maintainability;
-        for (severity, label, color) in [
-            (Severity::Critical, "Critical", "darkred"),
-            (Severity::High, "High", "red"),
-            (Severity::Medium, "Medium", "orange"),
-            (Severity::Low, "Low", "green"),
-            (Severity::Info, "Info", "blue"),
+        for (severity, label, color, legacy_color) in [
+            (Severity::Critical, "Critical", "b42318", "darkred"),
+            (Severity::High, "High", "red", "red"),
+            (Severity::Medium, "Medium", "806000", "orange"),
+            (Severity::Low, "Low", "1d4ed8", "green"),
+            (Severity::Info, "Info", "57606a", "blue"),
         ] {
             finding.severity = severity;
-            assert!(finding_body(&finding, false).starts_with(&format!(
-                "{SENTINEL_COMMENT_MARKER}\n\n\
-                 ![Maintainability | {label}](https://img.shields.io/badge/Maintainability-{label}-{color})"
+            let body = finding_body(&finding, false);
+            assert!(body.starts_with(&format!(
+                "{SENTINEL_COMMENT_MARKER}\n\n## Issue title\n\n\
+                 ![🛠️ Maintainability | {label}](https://img.shields.io/badge/%F0%9F%9B%A0%EF%B8%8F%20Maintainability-{label}-{color})\n\n"
             )));
+            let legacy = format!(
+                "{SENTINEL_COMMENT_MARKER}\n\n\
+                 ![Maintainability | {label}](https://img.shields.io/badge/Maintainability-{label}-{legacy_color})\n\n\
+                 ## Issue title\n\nObserved behavior\n\n**Suggestion:**\n\nSuggested change\n"
+            );
+            assert!(same_finding_body(&legacy, &body, &finding));
         }
     }
 
@@ -1458,8 +1575,9 @@ mod tests {
         over_limit.description = "x".repeat(BODY_LIMIT);
         let overview = format!(
             "{OVERVIEW_HEADER}\
-             | Bug | 0 | {INLINE_LIMIT} | 0 | 0 | 0 |\n\
-             | Test | 0 | 0 | 1 | 0 | 0 |\n"
+             | 🐛 Bug | — | **50** | — | — | — |\n\
+             | 🧪 Test | — | — | 1 | — | — |\n\
+             | **Total (51)** | — | **50** | 1 | — | — |\n"
         );
         let payload: Value =
             serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
