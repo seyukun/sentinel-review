@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env,
     fmt::Write as _,
     fs,
@@ -239,7 +239,8 @@ fn plan_matches<'a>(
             .is_some_and(|range| thread.right_range() == Some(range));
         if root.body != matched.original_body {
             ensure!(
-                matched.update && root.body == finding_body(finding, false, native_suggestion),
+                matched.update
+                    && same_finding_body(&root.body, &finding_body(finding, native_suggestion)),
                 "A matched review comment changed; rerun the review to refresh thread matches before publishing."
             );
         } else if matched.update
@@ -248,8 +249,8 @@ fn plan_matches<'a>(
             // 対象範囲に合う修正案がなければ、適用可能な既存の提案を残す。
             && (native_suggestion || !root.body.lines().any(|line| line == SUGGESTION_FENCE))
         {
-            let body = finding_body(finding, false, native_suggestion);
-            if root.body != body {
+            let body = finding_body(finding, native_suggestion);
+            if !same_finding_body(&root.body, &body) {
                 ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
                 updates.push((root.id.as_str(), body));
             }
@@ -445,7 +446,7 @@ struct InlineComment<'a> {
     start_side: Option<&'static str>,
 }
 
-// 行コメントと概要の振り分けおよびJSON化
+// 行コメントの作成、指摘の集計およびJSON化
 fn build_payload(
     head: &str,
     findings: &[&Finding],
@@ -470,13 +471,8 @@ fn build_payload(
             .or_insert_with(|| file.right_lines());
     }
 
-    let mut submission = Submission {
-        commit_id: head,
-        event: "COMMENT",
-        body: String::new(),
-        comments: Vec::new(),
-    };
-    let mut summary = 0;
+    let mut comments = Vec::new();
+    let mut counts = BTreeMap::<_, [usize; 5]>::new();
     for &finding in findings {
         if let Some(line) = finding.line
             && let Some(Some(ranges)) = right_lines.get(finding.file.as_str())
@@ -484,23 +480,23 @@ fn build_payload(
         {
             let proposal =
                 native_suggestion_range(finding).filter(|(start, _)| hunk.contains(&start.get()));
-            let body = finding_body(finding, false, proposal.is_some());
+            let body = finding_body(finding, proposal.is_some());
             // 投稿ジョブ再実行時の同一本文の再投稿防止
             if threads.iter().any(|thread| {
                 thread.overlaps(&finding.file, (line, line))
                     && proposal.is_none_or(|range| thread.right_range() == Some(range))
-                    && thread
-                        .root()
-                        .is_some_and(|root| root.sentinel_owned() && root.body == body)
+                    && thread.root().is_some_and(|root| {
+                        root.sentinel_owned() && same_finding_body(&root.body, &body)
+                    })
             }) {
                 continue;
             }
-            if submission.comments.len() < INLINE_LIMIT {
+            if comments.len() < INLINE_LIMIT {
                 ensure!(body.len() <= BODY_LIMIT, "a review comment exceeds 60 KiB");
                 let start_line = proposal
                     .map(|(start, _)| start)
                     .filter(|&start| start < line);
-                submission.comments.push(InlineComment {
+                comments.push(InlineComment {
                     path: &finding.file,
                     body,
                     line,
@@ -508,34 +504,39 @@ fn build_payload(
                     start_line,
                     start_side: start_line.map(|_| "RIGHT"),
                 });
-                continue;
             }
         }
-        let body = finding_body(finding, true, false);
-        ensure!(
-            submission.body.len() + 1 + body.len() <= BODY_LIMIT,
-            "the review summary exceeds 60 KiB"
-        );
-        submission.body.push('\n');
-        submission.body.push_str(&body);
-        summary += 1;
+        let severity = match finding.severity {
+            Severity::Critical => 0,
+            Severity::High => 1,
+            Severity::Medium => 2,
+            Severity::Low => 3,
+            Severity::Info => 4,
+        };
+        counts.entry(format!("{:?}", finding.category)).or_default()[severity] += 1;
     }
-    let inline = submission.comments.len();
-    let total = inline + summary;
-    if total == 0 {
+    if counts.is_empty() {
         return Ok(None);
     }
-    let overview = format!(
-        "## Sentinel Review\n\nFindings: {total} · {inline} inline · {summary} in summary\n"
-    );
-    ensure!(
-        overview.len() + submission.body.len() <= BODY_LIMIT,
-        "the review summary exceeds 60 KiB"
-    );
-    submission.body.insert_str(0, &overview);
-    serde_json::to_vec(&submission)
-        .map(Some)
-        .map_err(|_| anyhow!("could not encode the review payload"))
+    let mut body = "## Sentinel Review\n\n\
+                    | Tag | Critical | High | Medium | Low | Info |\n\
+                    | --- | --- | --- | --- | --- | --- |\n"
+        .to_owned();
+    for (tag, [critical, high, medium, low, info]) in counts {
+        writeln!(
+            body,
+            "| {tag} | {critical} | {high} | {medium} | {low} | {info} |"
+        )
+        .unwrap();
+    }
+    serde_json::to_vec(&Submission {
+        commit_id: head,
+        event: "COMMENT",
+        body,
+        comments,
+    })
+    .map(Some)
+    .map_err(|_| anyhow!("could not encode the review payload"))
 }
 
 fn severity_badge(severity: &Severity) -> (&'static str, &'static str) {
@@ -548,62 +549,45 @@ fn severity_badge(severity: &Severity) -> (&'static str, &'static str) {
     }
 }
 
-// 指摘本文と概要専用の位置情報をMarkdownで表示する。
-fn finding_body(finding: &Finding, include_location: bool, native_suggestion: bool) -> String {
+// 指摘本文をMarkdownで表示する。
+fn finding_body(finding: &Finding, native_suggestion: bool) -> String {
     let category = &finding.category;
     let (severity, color) = severity_badge(&finding.severity);
-    let mut body = if include_location {
-        String::new()
-    } else {
-        format!("{SENTINEL_COMMENT_MARKER}\n\n")
-    };
-    write!(
-        body,
-        "![{category:?} | {severity}](https://img.shields.io/badge/{category:?}-{severity}-{color})"
-    )
-    .unwrap();
-    if include_location {
-        let mut location = finding
-            .file
-            .replace("\r\n", " ")
-            .replace(char::is_control, " ");
-        if let Some(line) = finding.line {
-            write!(location, ":{line}").unwrap();
-        }
-        let ticks = location
-            .split(|ch| ch != '`')
-            .map(str::len)
-            .max()
-            .unwrap_or(0);
-        let delimiter = "`".repeat(ticks + 1);
-        let pad = if (location.starts_with([' ', '`']) || location.ends_with([' ', '`']))
-            && !location.bytes().all(|b| b == b' ')
-        {
-            " "
-        } else {
-            ""
-        };
-        write!(body, " · {delimiter}{pad}{location}{pad}{delimiter}").unwrap();
-    }
     let title = finding
         .title
         .replace("\r\n", " ")
         .replace(['\r', '\n'], " ");
-    write!(body, "\n\n# {title}\n\n").unwrap();
+    let mut body = format!(
+        "{SENTINEL_COMMENT_MARKER}\n\n\
+         ![{category:?} | {severity}](https://img.shields.io/badge/{category:?}-{severity}-{color})\n\n\
+         ## {title}\n\n"
+    );
     write_prose(&mut body, &finding.description);
     match &finding.suggestion {
         Some(Suggestion::Legacy(text)) => {
             body.push_str("\n**Suggestion:**\n\n");
             write_prose(&mut body, text);
         }
-        Some(Suggestion::Code(replacement)) => write_suggestion_code(
-            &mut body,
-            &replacement.code,
-            !include_location && native_suggestion,
-        ),
+        Some(Suggestion::Code(replacement)) => {
+            write_suggestion_code(&mut body, &replacement.code, native_suggestion);
+        }
         _ => {}
     }
     body
+}
+
+// 旧版のMarkdownとはタイトルの見出し記号だけを読み替えて比較する。
+fn same_finding_body(existing: &str, generated: &str) -> bool {
+    if existing == generated {
+        return true;
+    }
+    let Some((prefix, rest)) = generated.split_once("\n\n## ") else {
+        return false;
+    };
+    existing
+        .strip_prefix(prefix)
+        .and_then(|body| body.strip_prefix("\n\n# "))
+        == Some(rest)
 }
 
 fn write_suggestion_code(body: &mut String, code: &str, native: bool) {
@@ -678,6 +662,12 @@ mod tests {
 
     use super::*;
     use crate::review::{Category, Replacement, Review, ThreadMatch, ThreadResolution};
+
+    const OVERVIEW_HEADER: &str = concat!(
+        "## Sentinel Review\n\n",
+        "| Tag | Critical | High | Medium | Low | Info |\n",
+        "| --- | --- | --- | --- | --- | --- |\n",
+    );
 
     // レビュー成果物のテストデータ
     fn artifact(findings: Vec<Finding>) -> ReviewArtifact {
@@ -825,10 +815,12 @@ mod tests {
         artifact
     }
 
-    // 比較済み指摘の除外と同じ行の別指摘の保持
+    // 比較済み指摘と同一本文の除外、および同じ行の別指摘の保持
     #[test]
-    fn does_not_repost_a_match_or_hide_a_distinct_issue() {
-        let body = format!("{SENTINEL_COMMENT_MARKER}\n\nThe existing report");
+    fn counts_only_new_findings_without_hiding_distinct_issues() {
+        let mut duplicate = finding("file", Some(1));
+        duplicate.category = Category::Style;
+        let body = finding_body(&duplicate, false);
         let mut artifact = matched_artifact(&body, false);
         let threads = [ReviewThread::deserialize(thread(&body)).unwrap()];
         let files = [vec![pull_file("file", Some("@@ -1 +1 @@\n-old\n+new"))]];
@@ -842,16 +834,20 @@ mod tests {
 
         let mut distinct = finding("file", Some(1));
         distinct.title = "A different issue".to_owned();
-        artifact.review.findings.push(distinct);
+        artifact.review.findings.extend([distinct, duplicate]);
         let plan = plan_matches(&artifact, &threads).unwrap();
         let payload = build_payload(&artifact.head, &plan.new_findings, &files, &threads)
             .unwrap()
             .unwrap();
         let payload: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            payload["body"],
+            format!("{OVERVIEW_HEADER}| Bug | 0 | 1 | 0 | 0 | 0 |\n")
+        );
         assert_eq!(payload["comments"].as_array().unwrap().len(), 1);
         assert_eq!(
             payload["comments"][0]["body"],
-            finding_body(&artifact.review.findings[1], false, false)
+            finding_body(&artifact.review.findings[1], false)
         );
     }
 
@@ -860,7 +856,7 @@ mod tests {
     fn edits_only_an_eligible_root_and_skips_an_applied_edit() {
         let old_body = format!("{SENTINEL_COMMENT_MARKER}\n\nThe original report");
         let artifact = matched_artifact(&old_body, true);
-        let desired = finding_body(&artifact.review.findings[0], false, false);
+        let desired = finding_body(&artifact.review.findings[0], false);
         let original = thread(&old_body);
         let threads = [ReviewThread::deserialize(&original).unwrap()];
         let plan = plan_matches(&artifact, &threads).unwrap();
@@ -880,14 +876,13 @@ mod tests {
             assert!(plan.new_findings.is_empty());
             assert!(plan.updates.is_empty());
         }
-        let already_current = matched_artifact(&desired, true);
-        let threads = [ReviewThread::deserialize(thread(&desired)).unwrap()];
-        assert!(
-            plan_matches(&already_current, &threads)
-                .unwrap()
-                .updates
-                .is_empty()
-        );
+        let h1 = desired.replacen("\n\n## ", "\n\n# ", 1);
+        for body in [&desired, &h1] {
+            let already_current = matched_artifact(body, true);
+            let threads = [ReviewThread::deserialize(thread(body)).unwrap()];
+            let plan = plan_matches(&already_current, &threads).unwrap();
+            assert!(plan.new_findings.is_empty() && plan.updates.is_empty());
+        }
     }
 
     // 比較後の本文変更と古い位置の区別
@@ -954,7 +949,7 @@ mod tests {
     fn avoids_reposting_an_identical_owned_inline_comment() {
         let artifact = artifact(vec![finding("file", Some(1))]);
         let plan = plan_matches(&artifact, &[]).unwrap();
-        let body = finding_body(plan.new_findings[0], false, false);
+        let body = finding_body(plan.new_findings[0], false);
         let inline = [vec![pull_file("file", Some("@@ -1 +1 @@\n-old\n+new"))]];
         let owned = thread(&body);
         let mut resolved = owned.clone();
@@ -1012,7 +1007,7 @@ mod tests {
             let (text, block) = body
                 .split_once("**Suggestion:**\n\n```suggestion\n")
                 .unwrap();
-            assert!(text.ends_with("# Issue title\n\nObserved behavior\n\n"));
+            assert!(text.ends_with("\n\n## Issue title\n\nObserved behavior\n\n"));
             let contents = block.strip_suffix("```\n").unwrap();
             if code.is_empty() {
                 assert_eq!(contents, "");
@@ -1037,22 +1032,23 @@ mod tests {
             let files = [vec![pull_file("file", patch)]];
             let payload: Value =
                 serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
+            assert_eq!(
+                payload["body"],
+                format!("{OVERVIEW_HEADER}| Bug | 0 | 1 | 0 | 0 | 0 |\n")
+            );
             let comments = payload["comments"].as_array().unwrap();
-            let body = if inline {
+            if inline {
                 let comment = &comments[0];
                 assert_eq!(comment["line"], json!(line));
                 assert_eq!(comment["side"], "RIGHT");
                 assert!(comment.get("start_line").is_none());
                 assert!(comment.get("start_side").is_none());
-                &comment["body"]
+                let body = comment["body"].as_str().unwrap();
+                assert!(!body.contains(SUGGESTION_FENCE));
+                assert!(body.ends_with("\n\n        use_value();\n"));
             } else {
                 assert!(comments.is_empty());
-                &payload["body"]
             }
-            .as_str()
-            .unwrap();
-            assert!(!body.contains(SUGGESTION_FENCE));
-            assert!(body.ends_with("\n\n        use_value();\n"));
         }
     }
 
@@ -1068,29 +1064,17 @@ mod tests {
             code_finding("file", Some(2), Some(1), "a\rb"),
             code_finding("file", Some(2), Some(1), "a\0b"),
         ]);
-        let inline = [vec![pull_file("file", Some(TWO_HUNKS))]];
-        for files in [inline.as_slice(), &[]] {
-            let payload: Value =
-                serde_json::from_slice(&new_payload(&artifact, files).unwrap()).unwrap();
-            let literal = "\n\n    a\n    ```\n    ```suggestion\n    <tag> @owner\n    ```\n";
-            let comments = payload["comments"].as_array().unwrap();
-            let summary = payload["body"].as_str().unwrap();
-            if files.is_empty() {
-                assert!(summary.contains(literal));
-            } else {
-                assert!(comments[0]["body"].as_str().unwrap().ends_with(literal));
-            }
-            for body in comments
-                .iter()
-                .map(|comment| {
-                    assert!(comment.get("start_line").is_none());
-                    comment["body"].as_str().unwrap()
-                })
-                .chain([summary])
-            {
-                assert!(!body.lines().any(|line| line == SUGGESTION_FENCE));
-                assert!(!body.contains(['\r', '\0']));
-            }
+        let files = [vec![pull_file("file", Some(TWO_HUNKS))]];
+        let payload: Value =
+            serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
+        let literal = "\n\n    a\n    ```\n    ```suggestion\n    <tag> @owner\n    ```\n";
+        let comments = payload["comments"].as_array().unwrap();
+        assert!(comments[0]["body"].as_str().unwrap().ends_with(literal));
+        for comment in comments {
+            assert!(comment.get("start_line").is_none());
+            let body = comment["body"].as_str().unwrap();
+            assert!(!body.lines().any(|line| line == SUGGESTION_FENCE));
+            assert!(!body.contains(['\r', '\0']));
         }
     }
 
@@ -1164,7 +1148,7 @@ mod tests {
     #[test]
     fn keeps_existing_native_suggestions_without_an_eligible_replacement() {
         let old = code_finding("file", Some(3), Some(1), "old_fix();");
-        let old_body = finding_body(&old, false, true);
+        let old_body = finding_body(&old, true);
         let mut artifact = matched_artifact(&old_body, true);
         let threads = [ReviewThread::deserialize(ranged_thread(&old_body, 1, 3)).unwrap()];
         let mut no_proposal = finding("file", Some(3));
@@ -1185,14 +1169,22 @@ mod tests {
     fn deduplicates_and_replays_exact_native_bodies_on_the_same_range() {
         let mut artifact = matched_artifact("The previous report", true);
         artifact.review.findings[0] = code_finding("file", Some(3), Some(1), "use_value();");
+        artifact.review.findings[0].description =
+            "Observed behavior\n\n## Details\nMore text".to_owned();
         let finding = &artifact.review.findings[0];
-        let body = finding_body(finding, false, true);
-        let changed = body.replace("use_value();", "use_other_value();");
+        let body = finding_body(finding, true);
+        let h1 = body.replacen("\n\n## ", "\n\n# ", 1);
+        let changed_suggestion = h1.replace("use_value();", "use_other_value();");
+        let changed_description = h1.replace("## Details", "# Details");
+        let changed_marker = h1.replace(SENTINEL_COMMENT_MARKER, "<!-- different -->");
         let files = [vec![pull_file("file", Some(TWO_HUNKS))]];
         for (body, start, end, posts) in [
             (&body, 1, 3, false),
-            (&changed, 1, 3, true),
-            (&body, 2, 3, true),
+            (&h1, 1, 3, false),
+            (&changed_suggestion, 1, 3, true),
+            (&changed_description, 1, 3, true),
+            (&changed_marker, 1, 3, true),
+            (&h1, 2, 3, true),
             (&body, 1, 4, true),
         ] {
             let threads = [ReviewThread::deserialize(ranged_thread(body, start, end)).unwrap()];
@@ -1273,13 +1265,19 @@ mod tests {
         assert!(file.right_lines().is_none());
     }
 
-    // 厳密なファイル名と無効な位置の概要への集約
+    // 行を検証できない指摘もタグと重要度で集計する
     #[test]
-    fn sends_unmapped_findings_to_the_summary() {
+    fn counts_unmapped_findings_without_posting_details() {
+        let mut out_of_range = finding("src/demo.rs", Some(160));
+        out_of_range.category = Category::Security;
+        out_of_range.severity = Severity::Critical;
+        let mut unlocated = finding("src/demo.rs", None);
+        unlocated.category = Category::Maintainability;
+        unlocated.severity = Severity::Info;
         let artifact = artifact(vec![
             finding("src/demo.rs", Some(12)),
-            finding("src/demo.rs", Some(160)),
-            finding("src/demo.rs", None),
+            out_of_range,
+            unlocated,
             finding("Src/demo.rs", Some(12)),
             finding("missing.rs", Some(12)),
             finding("binary.dat", Some(12)),
@@ -1310,28 +1308,20 @@ mod tests {
             concat!(
                 "<!-- sentinel-review:v1 -->\n\n",
                 "![Bug | High](https://img.shields.io/badge/Bug-High-red)\n\n",
-                "# Issue title\n\n",
+                "## Issue title\n\n",
                 "Observed behavior\n\n",
                 "**Suggestion:**\n\nSuggested change\n",
             ),
         );
-        let summary = payload["body"].as_str().unwrap();
-        assert!(
-            summary.starts_with("## Sentinel Review\n\nFindings: 9 · 1 inline · 8 in summary\n\n")
+        assert_eq!(
+            payload["body"],
+            format!(
+                "{OVERVIEW_HEADER}\
+                 | Bug | 0 | 7 | 0 | 0 | 0 |\n\
+                 | Maintainability | 0 | 0 | 0 | 0 | 1 |\n\
+                 | Security | 1 | 0 | 0 | 0 | 0 |\n"
+            ),
         );
-        assert_eq!(summary.matches("\n# Issue title\n").count(), 8);
-        for location in [
-            "src/demo.rs:160",
-            "src/demo.rs",
-            "Src/demo.rs:12",
-            "missing.rs:12",
-            "binary.dat:12",
-            "truncated.rs:12",
-            "removed.rs:12",
-            "duplicated.rs:12",
-        ] {
-            assert!(summary.contains(&format!(" · `{location}`\n\n")));
-        }
     }
 
     #[test]
@@ -1361,13 +1351,14 @@ mod tests {
             serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
         let title = "Use `foo` with *care* (see [docs](https://example.com)) for #42";
         let badge = "![Other | Low](https://img.shields.io/badge/Other-Low-green)";
-        let text = format!("# {title}\n\n{description}\n\n**Suggestion:**\n\n{legacy}\n");
+        let text = format!("## {title}\n\n{description}\n\n**Suggestion:**\n\n{legacy}\n");
+        let overview = format!("{OVERVIEW_HEADER}| Other | 0 | 0 | 0 | 1 | 0 |\n");
         assert_eq!(
             payload,
             json!({
                 "commit_id": artifact.head,
                 "event": "COMMENT",
-                "body": "## Sentinel Review\n\nFindings: 1 · 1 inline · 0 in summary\n",
+                "body": overview,
                 "comments": [{
                     "path": path, "line": 1, "side": "RIGHT",
                     "body": format!("{SENTINEL_COMMENT_MARKER}\n\n{badge}\n\n{text}")
@@ -1377,13 +1368,7 @@ mod tests {
 
         let payload: Value = serde_json::from_slice(&new_payload(&artifact, &[]).unwrap()).unwrap();
         assert_eq!(payload["comments"], json!([]));
-        assert_eq!(
-            payload["body"],
-            format!(
-                "## Sentinel Review\n\nFindings: 1 · 0 inline · 1 in summary\n\n\
-                 {badge} · ```  src/a`` b\"\\&<@owner> .rs:1 ```\n\n{text}"
-            ),
-        );
+        assert_eq!(payload["body"], overview);
     }
 
     #[test]
@@ -1414,7 +1399,7 @@ mod tests {
         assert_eq!(comment["line"], 3);
         assert!(comment.get("start_line").is_none() && comment.get("start_side").is_none());
         assert!(comment["body"].as_str().unwrap().ends_with(&format!(
-            "\n\n# Issue title ```suggestion not_a_fence() ```\n\n{expected}\n\n\
+            "\n\n## Issue title ```suggestion not_a_fence() ```\n\n{expected}\n\n\
              **Suggestion:**\n\n```text\nlegacy();\n```\n"
         )));
 
@@ -1445,7 +1430,7 @@ mod tests {
             (Severity::Info, "Info", "blue"),
         ] {
             finding.severity = severity;
-            assert!(finding_body(&finding, false, false).starts_with(&format!(
+            assert!(finding_body(&finding, false).starts_with(&format!(
                 "{SENTINEL_COMMENT_MARKER}\n\n\
                  ![Maintainability | {label}](https://img.shields.io/badge/Maintainability-{label}-{color})"
             )));
@@ -1467,37 +1452,28 @@ mod tests {
                 .collect(),
         );
         artifact.review.findings[0].evidence = "x".repeat(BODY_LIMIT);
+        let over_limit = &mut artifact.review.findings[INLINE_LIMIT];
+        over_limit.category = Category::Test;
+        over_limit.severity = Severity::Medium;
+        over_limit.description = "x".repeat(BODY_LIMIT);
+        let overview = format!(
+            "{OVERVIEW_HEADER}\
+             | Bug | 0 | {INLINE_LIMIT} | 0 | 0 | 0 |\n\
+             | Test | 0 | 0 | 1 | 0 | 0 |\n"
+        );
         let payload: Value =
             serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
         assert_eq!(payload["comments"].as_array().unwrap().len(), INLINE_LIMIT);
-        let summary = payload["body"].as_str().unwrap();
-        assert!(summary.contains(&format!(
-            "Findings: {} · {INLINE_LIMIT} inline · 1 in summary",
-            INLINE_LIMIT + 1
-        )));
-        assert!(summary.contains(&format!("\n# Finding {INLINE_LIMIT}\n")));
-
-        artifact.review.findings[INLINE_LIMIT]
-            .description
-            .push_str(&"x".repeat(BODY_LIMIT - summary.len()));
-        let payload: Value =
-            serde_json::from_slice(&new_payload(&artifact, &files).unwrap()).unwrap();
-        assert_eq!(payload["body"].as_str().unwrap().len(), BODY_LIMIT);
-        artifact.review.findings[INLINE_LIMIT].description.push('x');
-        assert_eq!(
-            new_payload(&artifact, &files).unwrap_err().to_string(),
-            "the review summary exceeds 60 KiB"
-        );
+        assert_eq!(payload["body"], overview);
 
         artifact.review.findings[0].description = "界".repeat(BODY_LIMIT / 3);
         assert_eq!(
             new_payload(&artifact, &files).unwrap_err().to_string(),
             "a review comment exceeds 60 KiB"
         );
-        assert_eq!(
-            new_payload(&artifact, &[]).unwrap_err().to_string(),
-            "the review summary exceeds 60 KiB"
-        );
+        let payload: Value = serde_json::from_slice(&new_payload(&artifact, &[]).unwrap()).unwrap();
+        assert_eq!(payload["comments"], json!([]));
+        assert_eq!(payload["body"], overview);
     }
 
     // ベースとヘッドの不一致およびクローズ済み状態の拒否
