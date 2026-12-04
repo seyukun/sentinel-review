@@ -13,13 +13,14 @@ use std::{
     io::{self, Write},
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum, builder::TypedValueParser, error::ErrorKind};
 
-use review::{Language, ReviewArtifact};
+use review::{Language, ReviewArtifact, TokenUsage};
 
 // CLIのコマンドとオプション
 #[derive(Parser)]
@@ -296,7 +297,16 @@ fn run_review(
 ) -> Result<()> {
     let repository = env::current_dir()?;
     let change = diff::committed_diff(&repository, base, head)?;
-    let run = |prompt: &str| opencode::run(prompt, &config, timeout, opencode::Output::Text);
+    let token_usage = Mutex::new(Some(TokenUsage::default()));
+    let run = |prompt: &str| {
+        opencode::run(
+            prompt,
+            &config,
+            timeout,
+            opencode::Output::Text,
+            &token_usage,
+        )
+    };
 
     // 差分のみの独立レビューの集約
     let review = worker::review_patch(&change.patch, concurrency, run, |patch, _, retry| {
@@ -308,7 +318,13 @@ fn run_review(
                  Do not write the report in chat.\n\n",
             );
         }
-        opencode::run(&prompt, &config, timeout, opencode::Output::Review)
+        opencode::run(
+            &prompt,
+            &config,
+            timeout,
+            opencode::Output::Review,
+            &token_usage,
+        )
     })?;
 
     // 履歴は全レビュー完了後の投稿計画にだけ使う
@@ -355,6 +371,11 @@ fn run_review(
         review,
         thread_matches,
         thread_resolutions,
+        token_usage: token_usage
+            .into_inner()
+            .ok()
+            .flatten()
+            .filter(|usage| *usage != TokenUsage::default()),
     };
     if let Some(path) = artifact_path {
         write_artifact(path, &artifact)?;
@@ -495,6 +516,7 @@ mod tests {
             review: Review::default(),
             thread_matches: Vec::new(),
             thread_resolutions: Vec::new(),
+            token_usage: None,
         };
         write_artifact(&path, &artifact).unwrap();
         let input = fs::read_to_string(&path).unwrap();

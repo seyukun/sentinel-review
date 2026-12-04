@@ -21,7 +21,7 @@ use crate::{
         valid_repository,
     },
     process::capture,
-    review::{Category, Finding, ReviewArtifact, Severity, Suggestion},
+    review::{Category, Finding, ReviewArtifact, Severity, Suggestion, TokenUsage},
 };
 
 // 成果物、API応答、投稿本文の上限
@@ -132,7 +132,7 @@ pub(crate) fn run(repository: &str, pr_number: NonZeroU64, review_file: &Path) -
     } else {
         Vec::new()
     };
-    let payload = build_payload(&artifact.head, &new_findings, &files, &threads)?;
+    let payload = build_payload(&artifact, &new_findings, &files, &threads)?;
 
     for (id, body) in updates {
         if !current()? {
@@ -453,7 +453,7 @@ struct InlineComment<'a> {
 
 // 行コメントの作成、指摘の集計およびJSON化
 fn build_payload(
-    head: &str,
+    artifact: &ReviewArtifact,
     findings: &[&Finding],
     files: &[Vec<PullFile>],
     threads: &[ReviewThread],
@@ -518,9 +518,9 @@ fn build_payload(
         return Ok(None);
     }
     serde_json::to_vec(&Submission {
-        commit_id: head,
+        commit_id: &artifact.head,
         event: "COMMENT",
-        body: overview_body(counts),
+        body: overview_body(counts, artifact.token_usage),
         comments,
     })
     .map(Some)
@@ -560,7 +560,10 @@ fn category_tag(category: &Category) -> (&'static str, &'static str) {
     }
 }
 
-fn overview_body(counts: BTreeMap<(&str, &str), [usize; SEVERITY_BADGES.len()]>) -> String {
+fn overview_body(
+    counts: BTreeMap<(&str, &str), [usize; SEVERITY_BADGES.len()]>,
+    token_usage: Option<TokenUsage>,
+) -> String {
     let mut body = "## Sentinel Review\n\n| 🏷️ Tag |".to_owned();
     for (label, color, _) in SEVERITY_BADGES {
         write!(
@@ -584,6 +587,14 @@ fn overview_body(counts: BTreeMap<(&str, &str), [usize; SEVERITY_BADGES.len()]>)
     }
     let total = totals.iter().sum::<usize>();
     write_count_row(&mut body, &format!("**Total ({total})**"), totals);
+    if let Some(usage) = token_usage {
+        writeln!(
+            body,
+            "\nInput: `{}`, Cache: `{}`, Output: `{}`",
+            usage.input, usage.cache, usage.output
+        )
+        .unwrap();
+    }
     body
 }
 
@@ -757,12 +768,13 @@ mod tests {
             review: Review { findings },
             thread_matches: Vec::new(),
             thread_resolutions: Vec::new(),
+            token_usage: None,
         }
     }
 
     fn new_payload(artifact: &ReviewArtifact, files: &[Vec<PullFile>]) -> Result<Vec<u8>> {
         let plan = plan_matches(artifact, &[])?;
-        Ok(build_payload(&artifact.head, &plan.new_findings, files, &[])?.unwrap())
+        Ok(build_payload(artifact, &plan.new_findings, files, &[])?.unwrap())
     }
 
     // ファイル名と行番号を指定したテスト用指摘
@@ -907,7 +919,7 @@ mod tests {
         let plan = plan_matches(&artifact, &threads).unwrap();
         assert!(plan.updates.is_empty());
         assert!(
-            build_payload(&artifact.head, &plan.new_findings, &files, &threads)
+            build_payload(&artifact, &plan.new_findings, &files, &threads)
                 .unwrap()
                 .is_none()
         );
@@ -916,7 +928,7 @@ mod tests {
         distinct.title = "A different issue".to_owned();
         artifact.review.findings.extend([distinct, duplicate]);
         let plan = plan_matches(&artifact, &threads).unwrap();
-        let payload = build_payload(&artifact.head, &plan.new_findings, &files, &threads)
+        let payload = build_payload(&artifact, &plan.new_findings, &files, &threads)
             .unwrap()
             .unwrap();
         let payload: Value = serde_json::from_slice(&payload).unwrap();
@@ -1055,8 +1067,7 @@ mod tests {
             (owned, &[][..], true),
         ] {
             let threads = [ReviewThread::deserialize(data).unwrap()];
-            let payload =
-                build_payload(&artifact.head, &plan.new_findings, files, &threads).unwrap();
+            let payload = build_payload(&artifact, &plan.new_findings, files, &threads).unwrap();
             assert_eq!(payload.is_some(), posts);
         }
     }
@@ -1287,7 +1298,7 @@ mod tests {
             (&legacy_h2, 1, 4, true),
         ] {
             let threads = [ReviewThread::deserialize(ranged_thread(body, start, end)).unwrap()];
-            let payload = build_payload(&artifact.head, &[finding], &files, &threads).unwrap();
+            let payload = build_payload(&artifact, &[finding], &files, &threads).unwrap();
             assert_eq!(payload.is_some(), posts, "{start}..={end}: {body}");
             let plan = plan_matches(&artifact, &threads);
             if posts {
@@ -1425,6 +1436,31 @@ mod tests {
                  | **Total (9)** | **1** | **7** | — | — | 1 |\n"
             ),
         );
+    }
+
+    #[test]
+    fn renders_reported_token_usage_below_the_overview_table() {
+        let legacy = json!({
+            "base": "a".repeat(40),
+            "head": "b".repeat(40),
+            "review": { "findings": [finding("file", None)] },
+        });
+        let mut artifact = ReviewArtifact::parse(&legacy.to_string()).unwrap();
+        let table = format!("{OVERVIEW_HEADER}{BUG_HIGH_COUNTS}");
+        let payload: Value = serde_json::from_slice(&new_payload(&artifact, &[]).unwrap()).unwrap();
+        assert_eq!(payload["body"], table);
+
+        artifact.token_usage = Some(TokenUsage {
+            input: 123,
+            cache: 456,
+            output: 789,
+        });
+        let payload: Value = serde_json::from_slice(&new_payload(&artifact, &[]).unwrap()).unwrap();
+        assert_eq!(
+            payload["body"],
+            format!("{table}\nInput: `123`, Cache: `456`, Output: `789`\n")
+        );
+        assert!(build_payload(&artifact, &[], &[], &[]).unwrap().is_none());
     }
 
     #[test]

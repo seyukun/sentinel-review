@@ -363,6 +363,24 @@ fn overlapping_changes(
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TokenUsage {
+    pub(crate) input: u64,
+    pub(crate) cache: u64,
+    pub(crate) output: u64,
+}
+
+impl TokenUsage {
+    pub(crate) fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            input: self.input.checked_add(other.input)?,
+            cache: self.cache.checked_add(other.cache)?,
+            output: self.output.checked_add(other.output)?,
+        })
+    }
+}
+
 // レビュー成果物のコミットID・レビュー結果・既存指摘との対応
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -385,6 +403,12 @@ pub(crate) struct ReviewArtifact {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub(crate) thread_resolutions: Vec<ThreadResolution>,
+    #[serde(
+        default,
+        deserialize_with = "optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) token_usage: Option<TokenUsage>,
 }
 
 impl ReviewArtifact {
@@ -563,6 +587,12 @@ fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Re
     Object::deserialize(deserializer).map(|Object(value)| value)
 }
 
+fn optional_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Ok(Option::<Object<T>>::deserialize(deserializer)?.map(|Object(value)| value))
+}
+
 // 配列内の各要素をJSONオブジェクトに限定した読み込み
 fn object_vec<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
@@ -688,6 +718,7 @@ mod tests {
             let artifact = ReviewArtifact::parse(&input.to_string()).unwrap();
             assert!(artifact.thread_matches.is_empty());
             assert!(artifact.thread_resolutions.is_empty());
+            assert!(artifact.token_usage.is_none());
             assert_eq!(serde_json::to_value(artifact).unwrap(), input);
 
             input["thread_matches"] = json!([{
@@ -705,6 +736,7 @@ mod tests {
                 "start_line": 12,
                 "end_line": 12,
             }]);
+            input["token_usage"] = json!({"input": 12, "cache": 8, "output": 3});
             let artifact = ReviewArtifact::parse(&input.to_string()).unwrap();
             assert_eq!(serde_json::to_value(artifact).unwrap(), input);
 
@@ -769,6 +801,11 @@ mod tests {
             format!(r#"{{{ids},"review":{bad_finding}}}"#),
             format!(r#"{{{ids},{review},"thread_matches":[[0,"thread","comment","body",false]]}}"#),
             format!(r#"{{{ids},{review},"thread_resolutions":[["thread"]]}}"#),
+            format!(r#"{{{ids},{review},"token_usage":[1,2,3]}}"#),
+            format!(r#"{{{ids},{review},"token_usage":{{"input":-1,"cache":2,"output":3}}}}"#),
+            format!(
+                r#"{{{ids},{review},"token_usage":{{"input":1,"cache":2,"output":3,"private-marker":true}}}}"#
+            ),
         ] {
             let error = ReviewArtifact::parse(&input)
                 .err()

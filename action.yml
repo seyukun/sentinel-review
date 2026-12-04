@@ -8,6 +8,9 @@ inputs:
   head:
     description: Git head ref (defaults to HEAD)
     required: false
+  pr-number:
+    description: Pull request number for existing review thread lookup (defaults to the event PR number, if present)
+    required: false
   language:
     description: Language for review text (ja for Japanese, en for English)
     required: false
@@ -120,7 +123,7 @@ runs:
         SENTINEL_BASE: ${{ inputs.base }}
         SENTINEL_HEAD: ${{ inputs.head }}
         SENTINEL_LANGUAGE: ${{ inputs.language }}
-        SENTINEL_PR_NUMBER: ${{ github.event.pull_request.number }}
+        SENTINEL_PR_NUMBER: ${{ inputs.pr-number || github.event.pull_request.number }}
         GH_TOKEN: ${{ github.token }}
         LLM_API_TYPE: ${{ inputs.LLM_API_TYPE }}
         LLM_API_URL: ${{ inputs.LLM_API_URL }}

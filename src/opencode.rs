@@ -8,6 +8,7 @@ use std::{
     fs,
     num::NonZeroU32,
     path::Path,
+    sync::Mutex,
     time::Duration,
 };
 
@@ -19,6 +20,7 @@ use subprocess::{Exec, Redirection};
 
 use crate::{
     process::{capture, capture_with_summary},
+    review::TokenUsage,
     review_tool,
 };
 
@@ -51,6 +53,7 @@ pub(crate) fn run(
     config: &Config,
     timeout: Duration,
     output: Output,
+    token_usage: &Mutex<Option<TokenUsage>>,
 ) -> Result<String> {
     // PATH内の絶対パスだけを対象とする実行ファイル探索
     let path = env::var_os("PATH").context("OpenCode requires a trusted PATH")?;
@@ -166,13 +169,28 @@ pub(crate) fn run(
         exec = exec.env(PROVIDER_API_KEY_ENV, key);
     }
     // 異常時のCLI停止によるスタンドアロンサーバーのstdioリース解放
-    capture_review(exec, timeout, output)
+    capture_review(exec, timeout, output, token_usage)
 }
 
-fn capture_review(exec: Exec, timeout: Duration, output: Output) -> Result<String> {
+fn capture_review(
+    exec: Exec,
+    timeout: Duration,
+    output: Output,
+    token_usage: &Mutex<Option<TokenUsage>>,
+) -> Result<String> {
+    let record_usage = |stdout: &[u8]| {
+        let reported = reported_usage(stdout);
+        if let Ok(mut usage) = token_usage.lock() {
+            *usage = usage
+                .zip(reported)
+                .and_then(|(total, reported)| total.checked_add(reported));
+        }
+    };
     let stdout = capture_with_summary(exec, "OpenCode review", timeout, REVIEW_LIMIT, |stdout| {
+        record_usage(stdout);
         Some(summarize_events(stdout))
     })?;
+    record_usage(&stdout);
     parse_output(&stdout, output)
 }
 
@@ -509,18 +527,67 @@ enum RetryEvent {
     },
 }
 
+fn complete_events(stdout: &[u8]) -> impl Iterator<Item = Value> {
+    stdout
+        .split_inclusive(|&byte| byte == b'\n')
+        .take_while(|line| line.ends_with(b"\n"))
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+
+// OpenCode v2.4.2の完了イベントをメッセージ単位で集計し、範囲外の総計は報告しない
+fn reported_usage(stdout: &[u8]) -> Option<TokenUsage> {
+    let mut total = TokenUsage::default();
+    let mut seen = HashSet::new();
+    for event in complete_events(stdout) {
+        let part = &event["part"];
+        if event["type"].as_str() != Some("step_finish")
+            || part["type"].as_str() != Some("step-finish")
+        {
+            continue;
+        }
+        let (Some(session_id), Some(message_id)) =
+            (event["sessionID"].as_str(), part["messageID"].as_str())
+        else {
+            continue;
+        };
+        if session_id.trim().is_empty()
+            || message_id.trim().is_empty()
+            || part["sessionID"].as_str() != Some(session_id)
+        {
+            continue;
+        }
+        let tokens = &part["tokens"];
+        let (Some(input), Some(read), Some(write), Some(output), Some(reasoning)) = (
+            tokens["input"].as_u64(),
+            tokens["cache"]["read"].as_u64(),
+            tokens["cache"]["write"].as_u64(),
+            tokens["output"].as_u64(),
+            tokens["reasoning"].as_u64(),
+        ) else {
+            continue;
+        };
+        if [input, read, write, output, reasoning] == [0; 5]
+            || !seen.insert((session_id.to_owned(), message_id.to_owned()))
+        {
+            continue;
+        }
+
+        // OpenCodeは入力とキャッシュ、出力と推論を別々に計上する。
+        total = total.checked_add(TokenUsage {
+            input,
+            cache: read.checked_add(write)?,
+            output: output.checked_add(reasoning)?,
+        })?;
+    }
+    Some(total)
+}
+
 // 改行まで取得したイベントから種類と許可済みのエラー分類だけを集計する
 fn summarize_events(stdout: &[u8]) -> String {
     let (mut starts, mut texts, mut finishes, mut tools, mut retries, mut errors) =
         (0, 0, 0, 0, 0, 0);
     let mut last_error_class = "none";
-    for line in stdout.split_inclusive(|&byte| byte == b'\n') {
-        if !line.ends_with(b"\n") {
-            break;
-        }
-        let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
+    for event in complete_events(stdout) {
         let kind = event.get("type").and_then(Value::as_str);
         match kind {
             Some("step_start") => starts += 1,
@@ -1297,11 +1364,70 @@ mod tests {
         "\n"
     );
 
+    fn stop_with_tokens(tokens: Value) -> String {
+        let mut event: Value = serde_json::from_str(STOP).unwrap();
+        event["part"]["tokens"] = tokens;
+        format!("{event}\n")
+    }
+
+    #[test]
+    fn collects_usage_only_from_valid_unique_completed_steps() {
+        let first = stop_with_tokens(json!({
+            "input": 9, "output": 2, "reasoning": 5, "cache": {"read": 6, "write": 4},
+        }));
+        let second = first
+            .replace("msg_1", "msg_2")
+            .replace("\"stop\"", "\"error\"");
+        let zero = stop_with_tokens(json!({
+            "input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0},
+        }));
+        let malformed = stop_with_tokens(json!({
+            "input": 9, "output": -1, "reasoning": 5, "cache": {"read": 6, "write": 4},
+        }));
+        let mismatched = first.replacen("ses_1", "unmatched", 1);
+        let incomplete = first.replace("msg_1", "msg_3");
+        let ignored = format!("{STOP}{zero}{malformed}{mismatched}");
+        assert_eq!(
+            reported_usage(ignored.as_bytes()),
+            Some(TokenUsage::default())
+        );
+        let stdout = format!("{ignored}{first}{second}{first}{}", incomplete.trim_end());
+        assert_eq!(
+            reported_usage(stdout.as_bytes()),
+            Some(TokenUsage {
+                input: 18,
+                cache: 20,
+                output: 14,
+            })
+        );
+
+        let stdout = format!("{START}{TEXT}{malformed}");
+        assert_eq!(
+            parse_output(stdout.as_bytes(), Output::Text).unwrap(),
+            "assistant text"
+        );
+
+        let max_input = stop_with_tokens(json!({
+            "input": u64::MAX, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0},
+        }));
+        assert_eq!(
+            reported_usage(format!("{max_input}{second}").as_bytes()),
+            None
+        );
+        let cache_overflow = stop_with_tokens(json!({
+            "input": 0, "output": 0, "reasoning": 0, "cache": {"read": u64::MAX, "write": 1},
+        }));
+        assert_eq!(reported_usage(cache_overflow.as_bytes()), None);
+    }
+
     // 通信中、終了待ち、異常終了のいずれでも応答を返さず安全な診断だけを残す
     #[cfg(unix)]
     #[test]
     fn captures_only_safe_diagnostics_on_timeout_or_failure() {
-        let output = format!("{START}{RETRY}{TEXT}{STOP}");
+        let stop = stop_with_tokens(json!({
+            "input": 7, "output": 2, "reasoning": 3, "cache": {"read": 2, "write": 1},
+        }));
+        let output = format!("{START}{RETRY}{TEXT}{stop}");
         for (command, cause) in [
             ("exec /bin/sleep 10", "timed out during communication"),
             (
@@ -1311,12 +1437,14 @@ mod tests {
             ("exit 7", "failed (exit code 7)"),
         ] {
             let script = format!(r#"printf '%s' "$1"; printf '%s' private-stderr >&2; {command}"#);
+            let token_usage = Mutex::new(Some(TokenUsage::default()));
             let error = capture_review(
                 Exec::cmd("/bin/sh")
                     .args(["-c", &script, "fixture", &output])
                     .stdin(Redirection::Null),
                 Duration::from_secs(1),
                 Output::Text,
+                &token_usage,
             )
             .unwrap_err();
             assert_eq!(
@@ -1325,6 +1453,14 @@ mod tests {
                     "OpenCode stdout events: step_start=1, text=1, step_finish=1, \
                      tool_use=0, retry=1, error=0; last retry/error class=provider.rate-limit: OpenCode review {cause}"
                 )
+            );
+            assert_eq!(
+                token_usage.into_inner().unwrap(),
+                Some(TokenUsage {
+                    input: 7,
+                    cache: 3,
+                    output: 5,
+                })
             );
         }
     }
@@ -1374,6 +1510,42 @@ mod tests {
                 },
             })
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retains_usage_from_an_invalid_submission_and_its_retry() {
+        let token_usage = Mutex::new(Some(TokenUsage::default()));
+        let stop = stop_with_tokens(json!({
+            "input": 4, "output": 2, "reasoning": 3, "cache": {"read": 1, "write": 0},
+        }));
+        let run = |stdout: &str| {
+            capture_review(
+                Exec::cmd("/bin/sh")
+                    .args(["-c", r#"printf '%s' "$1""#, "fixture", stdout])
+                    .stdin(Redirection::Null),
+                Duration::from_secs(5),
+                Output::Review,
+                &token_usage,
+            )
+        };
+        assert!(
+            run(&format!("{START}{stop}"))
+                .unwrap_err()
+                .is::<InvalidSubmission>()
+        );
+
+        let tool = submission_event(json!({"findings": []}));
+        let retry = format!("{START}{tool}{stop}").replace("ses_1", "ses_2");
+        assert_eq!(run(&retry).unwrap(), r#"{"findings":[]}"#);
+        assert_eq!(
+            token_usage.into_inner().unwrap(),
+            Some(TokenUsage {
+                input: 8,
+                cache: 2,
+                output: 10,
+            })
+        );
     }
 
     #[test]
