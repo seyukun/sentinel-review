@@ -1,0 +1,198 @@
+name: Sentinel self-review
+
+on:
+  pull_request:
+  issue_comment:
+    types: [created]
+
+# 同じ PR での既存コメントの照合と投稿の直列化
+concurrency:
+  group: >-
+    sentinel-review-${{
+      (github.event_name == 'pull_request' && github.event.pull_request.number) ||
+      (github.event_name == 'issue_comment' &&
+        github.server_url == 'https://github.com' &&
+        github.event.issue.pull_request &&
+        github.event.issue.state == 'open' &&
+        github.event.comment.user.type == 'User' &&
+        contains(github.event.comment.body, '/sentinel review') &&
+        github.event.issue.number) ||
+      format('run-{0}-{1}', github.run_id, github.run_attempt)
+    }}
+  cancel-in-progress: false
+  # 未認可の候補コメントが、待機中のレビューを置き換えないようにする。
+  queue: max
+
+jobs:
+  prepare:
+    if: >-
+      github.server_url == 'https://github.com' &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        github.event.issue.state == 'open' &&
+        github.event.comment.user.type == 'User' &&
+        contains(github.event.comment.body, '/sentinel review')))
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      number: ${{ steps.target.outputs.number }}
+      base: ${{ steps.target.outputs.base }}
+      head: ${{ steps.target.outputs.head }}
+    steps:
+      - name: Verify pull request target
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+        run: |
+          set -euo pipefail
+
+          requested_number=null
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              pr=$(jq -ce '.pull_request' "$GITHUB_EVENT_PATH" 2>/dev/null)
+              ;;
+            issue_comment)
+              # contains は候補の絞り込みに使い、本文の照合は jq 内で行う。
+              if ! comment=$(jq -esr '
+                select(length == 1)[] |
+                select(.action == "created" and .issue.state == "open" and
+                  (.issue.pull_request | type == "object") and .comment.user.type == "User" and
+                  (.comment.body | type == "string" and test("\\A[[:space:]]*/sentinel review[[:space:]]*\\z")) and
+                  (.comment.user.login | type == "string" and test("\\A[A-Za-z0-9_-]+\\z")) and
+                  (.comment.user.id | type == "number" and . > 0 and . <= 9007199254740991 and floor == .) and
+                  (.issue.number | type == "number" and . > 0 and . <= 2147483647 and floor == .)) |
+                [(.issue.number | floor), .comment.user.login, (.comment.user.id | floor)] | @tsv
+              ' "$GITHUB_EVENT_PATH" 2>/dev/null); then
+                echo '::notice::Sentinel skipped: expected a new /sentinel review comment from a user on an open pull request.'
+                exit 0
+              fi
+              IFS=$'\t' read -r requested_number login user_id <<< "$comment"
+
+              : "${GH_TOKEN:?The workflow token is required}"
+              if ! permission=$(gh api --hostname github.com --method GET \
+                "repos/$GITHUB_REPOSITORY/collaborators/$login/permission" 2>/dev/null); then
+                echo '::error::Sentinel could not check repository permissions.'
+                exit 1
+              fi
+              if ! jq -es --argjson user_id "$user_id" '
+                select(length == 1)[] |
+                .user.id == $user_id and (.permission == "write" or .permission == "admin")
+              ' >/dev/null 2>&1 <<< "$permission"; then
+                echo '::notice::Sentinel skipped: the comment author could not be verified with write or admin permission.'
+                exit 0
+              fi
+              if ! pr=$(gh api --hostname github.com --method GET \
+                "repos/$GITHUB_REPOSITORY/pulls/$requested_number" 2>/dev/null); then
+                echo '::error::Sentinel could not read the pull request.'
+                exit 1
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
+
+          if ! target=$(jq -esr --arg repository "$GITHUB_REPOSITORY" --argjson requested_number "$requested_number" '
+            def full_sha: type == "string" and test("\\A([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})\\z");
+            select(length == 1)[] |
+            select(.state == "open" and .base.repo.full_name == $repository and .head.repo.full_name == $repository and
+              (.number | type == "number" and . > 0 and . <= 2147483647 and floor == .) and
+              ($requested_number == null or .number == $requested_number) and
+              (.base.sha | full_sha) and (.head.sha | full_sha)) |
+            "number=\(.number | floor)\nbase=\(.base.sha)\nhead=\(.head.sha)"
+          ' 2>/dev/null <<< "$pr"); then
+            echo '::notice::Sentinel skipped: expected an open same-repository pull request with valid commit SHAs.'
+            exit 0
+          fi
+          printf '%s\n' "$target" >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: prepare
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.number != '' &&
+      needs.prepare.outputs.base != '' &&
+      needs.prepare.outputs.head != '' &&
+      vars.LLM_API_URL != '' &&
+      vars.LLM_MODEL_ID != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check out Sentinel
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: sentinel
+          persist-credentials: false
+      - name: Check out pull request
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+          path: pull-request
+          fetch-depth: 0
+          persist-credentials: false
+      - id: review
+        uses: ./sentinel
+        with:
+          pr-number: ${{ needs.prepare.outputs.number }}
+          base: ${{ needs.prepare.outputs.base }}
+          head: ${{ needs.prepare.outputs.head }}
+          language: ja
+          LLM_API_TYPE: ${{ vars.LLM_API_TYPE }}
+          LLM_API_URL: ${{ vars.LLM_API_URL }}
+          LLM_MODEL_ID: ${{ vars.LLM_MODEL_ID }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT }}
+          LLM_MAX_INPUT_TOKENS: ${{ vars.LLM_MAX_INPUT_TOKENS }}
+          LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
+          LLM_AGENT_CONCURRENT: ${{ vars.LLM_AGENT_CONCURRENT }}
+          LLM_AGENT_TIMEOUT_SECONDS: ${{ vars.LLM_AGENT_TIMEOUT_SECONDS || '600' }}
+          working-directory: pull-request
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sentinel-review-${{ github.run_attempt }}-${{ job.check_run_id }}
+          path: ${{ steps.review.outputs.review-file }}
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, review]
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.number != '' &&
+      needs.prepare.outputs.base != '' &&
+      needs.prepare.outputs.head != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      # スレッドの Resolve に必要な権限
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out Sentinel
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: sentinel
+          persist-credentials: false
+      - id: result
+        if: needs.review.outputs.artifact-id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.review.outputs.artifact-id }}
+          path: ${{ runner.temp }}/sentinel-result
+      - uses: ./sentinel/publish
+        with:
+          pr-number: ${{ needs.prepare.outputs.number }}
+          review-file: ${{ steps.result.outputs.download-path != '' && format('{0}/review.json', steps.result.outputs.download-path) || '' }}
+          base: ${{ needs.prepare.outputs.base }}
+          head: ${{ needs.prepare.outputs.head }}
+          github-token: ${{ github.token }}
