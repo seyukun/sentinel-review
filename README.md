@@ -104,16 +104,19 @@ jobs:
         with:
           pr-number: ${{ github.event.pull_request.number }}
           review-file: ${{ steps.result.outputs.download-path != '' && format('{0}/review.json', steps.result.outputs.download-path) || '' }}
+          # sticky: 'true'
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
           github-token: ${{ github.token }}
 ```
 
-For these PRs, the publish job runs even if the review job fails or is skipped, unless the workflow is cancelled. Without an artifact, it uses the pinned base and head commits for Outdated cleanup only. A failed download or invalid artifact still fails the publish job.
+For these PRs, the publish job runs even if the review job fails or is skipped, unless the workflow is cancelled. Without an artifact, it uses the PR event's base and head commits for Outdated cleanup only. A failed download or invalid artifact still fails the publish job.
 
-The publisher checks that the PR is open and that its base and head commits still match the pinned commits. Under **Sentinel Review**, a single table lists tags alphabetically with their emoji, uses Shields.io severity badges as column headers, and ends with a **Total (N)** row. Counts are right-aligned, with `—` for zero and bold nonzero Critical and High counts. The table counts all new findings after duplicate checks, including findings without an inline comment. Up to 50 findings with verified positions on the head side of the PR diff become inline comments in **Files changed**. Empty or out-of-date results do not create a review.
+The publisher checks that the PR is open and that its base and head commits still match the artifact or, for cleanup without an artifact, the PR event. Under **Sentinel Review**, a single table lists tags alphabetically with their emoji, uses Shields.io severity badges as column headers, and ends with a **Total (N)** row. Counts are right-aligned, with `—` for zero and bold nonzero Critical and High counts. The table counts all new findings after duplicate checks, including findings without an inline comment. Up to 50 findings with verified positions on the head side of the PR diff become inline comments in **Files changed**. By default, the summary appears in the review body, and no review is posted if there are no new findings or the result is out of date.
 
-The overview sums the token counts reported by OpenCode across the run: **Input** (uncached input), **Cache** (cache reads plus writes), and **Output** (visible output plus reasoning). The usage line appears below the table when counts are available. Token usage alone does not create a review when there are no new findings.
+The overview sums the token counts reported by OpenCode across the run: **Input** (uncached input), **Cache** (cache reads plus writes), and **Output** (visible output plus reasoning). The usage line appears below the table when counts are available.
+
+Uncomment `sticky: 'true'` in the publish step to put the latest run's new finding counts and available token usage in one regular comment on the PR's **Conversation** tab. A successful run updates the comment in place even when there are no new findings. In this mode, Sentinel posts a separate review only for new inline findings. If there is no artifact, the artifact is out of date, or the PR is closed, the summary stays unchanged.
 
 Each inline comment starts with a short Markdown `##` heading, followed by one badge with the same tag emoji and severity color as the summary (such as `🐛 Bug | High`). The explanation describes the cause and impact with evidence from the patch. When a fix is suggested, **Suggestion:** comes last. Tags are Bug, Security, Performance, Design, Maintainability, Readability, Test, Style, and Other.
 
@@ -127,15 +130,7 @@ Sentinel first reviews the diff without existing comments. It then uses the mode
 
 The model can also propose resolving an open, non-Outdated inline thread owned by Sentinel if it has no replies and the file diff from the comment's original reviewed commit to the current PR head shows a concrete fix in an overlapping hunk. A fresh finding with an overlapping range or no line number in that file blocks the resolution. The publisher rechecks the PR and live thread before resolving it. If the fix is uncertain, the thread stays open.
 
-Independently, the publisher resolves open Outdated inline threads owned by Sentinel, including threads with replies, even when there are no new findings or no artifact. Resolved discussions remain visible. The review job needs `pull-requests: read` for thread lookup. The publish job needs `pull-requests: write` to post and edit comments and `contents: write` to resolve threads. Each run can edit up to 50 comments and resolve up to 50 threads total.
-
-### Request a review from a PR comment
-
-The `issue_comment` trigger requires the workflow to be on the default branch. On GitHub.com, post `/sentinel review` as a new comment in the **Conversation** tab of an open, same-repository PR (drafts included). The entire comment must match the command exactly after trimming surrounding whitespace. Only humans with effective `write`, `maintain`, or `admin` access to the repository can trigger a review.
-
-For a comment request, Sentinel fetches and pins the PR's base and head when the run starts. It reviews the full PR diff from their Git merge base to the head. Comment-triggered and automatic reviews for the same PR run one at a time. Duplicate handling stays the same, and no new review is posted if there are no new findings. Follow progress in the repository's **Actions** tab.
-
-To adapt the [self-review workflow](.github/workflows/sentinel-review.yml), omit the steps that check out Sentinel itself and use `seyukun/sentinel-review@v1` and `seyukun/sentinel-review/publish@v1` once published. Pass the validated PR number to both actions as `pr-number`.
+Independently, the publisher resolves open Outdated inline threads owned by Sentinel, including threads with replies, even when there are no new findings or no artifact. Resolved discussions remain visible. The review job needs `pull-requests: read` for thread lookup. The publish job needs `pull-requests: write` to post and edit comments and `contents: write` to resolve threads. Each run can edit up to 50 inline comments and resolve up to 50 threads total.
 
 ### Review action inputs
 
@@ -145,7 +140,6 @@ In API mode, set `LLM_API_URL` and `LLM_MODEL_ID` together. Sentinel generates t
 | --- | --- | --- |
 | `base` | Base Git ref or commit SHA | Required |
 | `head` | Head Git ref or commit SHA | `HEAD` |
-| `pr-number` | Positive PR number in the current repository, used to look up existing review threads | `github.event.pull_request.number` if present; otherwise unset |
 | `language` | Language of generated review text: `en` (English) or `ja` (Japanese) | Model choice |
 | `LLM_API_TYPE` | `completions` (OpenAI Chat Completions), `responses` (OpenAI Responses), or `anthropic` (Anthropic Messages API) | `completions` in API mode |
 | `LLM_API_URL` | HTTP(S) base URL (for example, `https://llm.example.com/v1`) or a full endpoint URL ending in `/chat/completions` for `completions`, `/responses` for `responses`, or `/messages` for `anthropic`. No query, fragment, or user info. | Unset |
@@ -182,8 +176,9 @@ Call `seyukun/sentinel-review/publish@<ref>` in a separate job to publish an art
 | --- | --- | --- |
 | `pr-number` | GitHub pull request number | Required |
 | `review-file` | Absolute path to the downloaded review artifact JSON | Unset |
-| `base` | Full SHA of the pinned PR base commit (40 or 64 hex digits) | Unset |
-| `head` | Full SHA of the pinned PR head commit (40 or 64 hex digits) | Unset |
+| `sticky` | Update one summary comment on the PR's **Conversation** tab | `false` |
+| `base` | Full base commit SHA from the PR event (40 or 64 hex digits) | Unset |
+| `head` | Full head commit SHA from the PR event (40 or 64 hex digits) | Unset |
 | `github-token` | GitHub token with `pull-requests: write` for posting and editing and `contents: write` for resolving threads | Required |
 | `repository` | GitHub repository as `owner/repo` | Current workflow repository |
 
@@ -210,6 +205,12 @@ Set the session timeout with `--llm-agent-timeout-seconds` or `LLM_AGENT_TIMEOUT
 For native OpenCode settings, use `--model`, optional `--providers`, and `SENTINEL_PROVIDER_API_KEY` if needed. Leave the API-mode flags and variables unset; `LLM_AGENT_CONCURRENT` and `LLM_AGENT_TIMEOUT_SECONDS` can still be set.
 
 Sentinel reviews committed changes from the merge base to the head. JSON goes to stdout; an empty diff skips the initial review and returns `{"findings":[]}`. Checks for fixes to existing threads still run when producing a PR artifact and there is a relevant change since the original comment. Run and validation errors go to stderr and produce a nonzero exit code. Finding severity does not affect the exit code.
+
+With `gh` installed and `GH_TOKEN` set, publish an existing artifact with a sticky summary:
+
+```sh
+sentinel publish --sticky --repository OWNER/REPO --pr-number 123 --review-file review.json
+```
 
 ### Implementation
 

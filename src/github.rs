@@ -1,4 +1,4 @@
-use std::{env, num::NonZeroU64, path::Path, time::Duration};
+use std::{collections::HashSet, env, num::NonZeroU64, path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -10,11 +10,14 @@ use crate::process::capture;
 pub(crate) const API_LIMIT: usize = 1024 * 1024;
 pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const SENTINEL_COMMENT_MARKER: &str = "<!-- sentinel-review:v1 -->";
+pub(crate) const STICKY_SUMMARY_MARKER: &str = "<!-- sentinel-review:sticky-summary:v1 -->";
 // shortcut: 更新と解決を各50件まで、超過時の分割実行
 pub(crate) const THREAD_MUTATION_LIMIT: usize = 50;
 const COMMENT_BODY_LIMIT: usize = 60 * 1024;
 const THREAD_LOOKUP: &str = "GitHub review thread lookup";
 const INVALID_THREADS: &str = "invalid response from GitHub review thread lookup";
+const STICKY_SUMMARY_LOOKUP: &str = "GitHub sticky summary lookup";
+const INVALID_STICKY_SUMMARY: &str = "invalid response from GitHub sticky summary lookup";
 
 // 返信本文を取得せず、件数だけで会話の有無を判定する
 const REVIEW_THREADS_QUERY: &str = r#"
@@ -69,6 +72,32 @@ fragment SentinelThread on PullRequestReviewThread {
 }
 "#;
 
+const STICKY_SUMMARY_QUERY: &str = r#"
+query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      id
+      comments(first: 100, after: $endCursor) {
+        nodes { id body author { __typename login } viewerDidAuthor }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"#;
+
+const ADD_COMMENT: &str = r#"
+mutation($input: AddCommentInput!) {
+  addComment(input: $input) { subject { id } commentEdge { node { id } } }
+}
+"#;
+
+const UPDATE_ISSUE_COMMENT: &str = r#"
+mutation($input: UpdateIssueCommentInput!) {
+  updateIssueComment(input: $input) { issueComment { id } }
+}
+"#;
+
 const UPDATE_COMMENT: &str = r#"
 mutation($input: UpdatePullRequestReviewCommentInput!) {
   updatePullRequestReviewComment(input: $input) { pullRequestReviewComment { id } }
@@ -120,6 +149,32 @@ struct CommentAuthor {
     #[serde(rename = "__typename")]
     kind: Option<String>,
     login: Option<String>,
+}
+
+impl CommentAuthor {
+    fn is_actions_bot(&self) -> bool {
+        self.kind.as_deref() == Some("Bot")
+            && matches!(
+                self.login.as_deref(),
+                Some("github-actions" | "github-actions[bot]")
+            )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueComment {
+    id: String,
+    body: String,
+    // A deleted author can be null, but the query must return the field.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    author: Option<CommentAuthor>,
+    viewer_did_author: bool,
+}
+
+pub(crate) struct StickySummary {
+    pull_id: String,
+    existing: Option<IssueComment>,
 }
 
 #[derive(Deserialize)]
@@ -194,13 +249,10 @@ impl ReviewComment {
     }
 
     pub(crate) fn sentinel_owned(&self) -> bool {
-        let actions_bot = self.author.as_ref().is_some_and(|author| {
-            author.kind.as_deref() == Some("Bot")
-                && matches!(
-                    author.login.as_deref(),
-                    Some("github-actions" | "github-actions[bot]")
-                )
-        });
+        let actions_bot = self
+            .author
+            .as_ref()
+            .is_some_and(CommentAuthor::is_actions_bot);
         if self.body.lines().next() == Some(SENTINEL_COMMENT_MARKER) {
             return actions_bot || self.viewer_did_author;
         }
@@ -326,17 +378,34 @@ pub(crate) fn review_threads(
     head: &str,
     config: &Path,
 ) -> Result<Option<Vec<ReviewThread>>> {
+    let pages = pull_request_pages(
+        repository,
+        pr_number,
+        config,
+        &format!("{REVIEW_THREADS_QUERY}{REVIEW_THREAD_FIELDS}"),
+        THREAD_LOOKUP,
+    )?;
+    collect_threads(&pages, base, head)
+}
+
+fn pull_request_pages(
+    repository: &str,
+    pr_number: NonZeroU64,
+    config: &Path,
+    query: &str,
+    operation: &str,
+) -> Result<Vec<Value>> {
     let (owner, repo) = repository
         .split_once('/')
         .filter(|_| valid_repository(repository))
         .context("expected a GitHub owner/repo")?;
     let number = i32::try_from(pr_number.get()).context("expected a positive GraphQL Int")?;
-    let pages: Vec<Value> = get_json(
+    get_json(
         gh_api("graphql", config).args([
             "--paginate",
             "--slurp",
             "-f",
-            &format!("query={REVIEW_THREADS_QUERY}{REVIEW_THREAD_FIELDS}"),
+            &format!("query={query}"),
             "-f",
             &format!("owner={owner}"),
             "-f",
@@ -344,10 +413,9 @@ pub(crate) fn review_threads(
             "-F",
             &format!("number={number}"),
         ]),
-        THREAD_LOOKUP,
+        operation,
         API_LIMIT,
-    )?;
-    collect_threads(&pages, base, head)
+    )
 }
 
 // Resolve直前に、列挙済みのスレッドと所属PRを一緒に再取得する
@@ -402,6 +470,118 @@ fn current_pull(pull: &Value, base: &str, head: &str) -> Result<bool> {
     let base_oid = pull["baseRefOid"].as_str().context(INVALID_THREADS)?;
     let head_oid = pull["headRefOid"].as_str().context(INVALID_THREADS)?;
     Ok(state == "OPEN" && base_oid == base && head_oid == head)
+}
+
+pub(crate) fn sticky_summary(
+    repository: &str,
+    pr_number: NonZeroU64,
+    config: &Path,
+) -> Result<StickySummary> {
+    let pages = pull_request_pages(
+        repository,
+        pr_number,
+        config,
+        STICKY_SUMMARY_QUERY,
+        STICKY_SUMMARY_LOOKUP,
+    )?;
+    collect_sticky_summary(&pages)
+}
+
+fn collect_sticky_summary(pages: &[Value]) -> Result<StickySummary> {
+    let mut pull_id = None;
+    let mut existing = None;
+    let mut cursors = HashSet::new();
+    for (index, page) in pages.iter().enumerate() {
+        let pull = graphql_result(page, "/data/repository/pullRequest", INVALID_STICKY_SUMMARY)?;
+        let id = nonempty_string(&pull["id"]).context(INVALID_STICKY_SUMMARY)?;
+        ensure!(*pull_id.get_or_insert(id) == id, INVALID_STICKY_SUMMARY);
+
+        let comments = &pull["comments"];
+        let page_info = &comments["pageInfo"];
+        let more = index + 1 < pages.len();
+        let valid_cursor = match page_info.get("endCursor") {
+            Some(Value::Null) => !more,
+            Some(cursor) => nonempty_string(cursor).is_some_and(|cursor| cursors.insert(cursor)),
+            None => false,
+        };
+        ensure!(
+            page_info["hasNextPage"].as_bool() == Some(more) && valid_cursor,
+            INVALID_STICKY_SUMMARY
+        );
+
+        let nodes = Vec::<IssueComment>::deserialize(&comments["nodes"])
+            .map_err(|_| anyhow!(INVALID_STICKY_SUMMARY))?;
+        for comment in nodes {
+            ensure!(
+                !comment.id.trim().is_empty()
+                    && comment.author.as_ref().is_none_or(|author| {
+                        author.kind.as_ref().is_some_and(|kind| !kind.is_empty())
+                            && author.login.as_ref().is_some_and(|login| !login.is_empty())
+                    }),
+                INVALID_STICKY_SUMMARY
+            );
+            if existing.is_none()
+                && comment.body.lines().next() == Some(STICKY_SUMMARY_MARKER)
+                && (comment.viewer_did_author
+                    || comment
+                        .author
+                        .as_ref()
+                        .is_some_and(CommentAuthor::is_actions_bot))
+            {
+                existing = Some(comment);
+            }
+        }
+    }
+    Ok(StickySummary {
+        pull_id: pull_id.context(INVALID_STICKY_SUMMARY)?.to_owned(),
+        existing,
+    })
+}
+
+fn nonempty_string(value: &Value) -> Option<&str> {
+    value.as_str().filter(|value| !value.trim().is_empty())
+}
+
+impl StickySummary {
+    pub(crate) fn needs_write(&self, body: &str) -> bool {
+        self.existing
+            .as_ref()
+            .is_none_or(|comment| comment.body != body)
+    }
+
+    pub(crate) fn write(&self, config: &Path, body: &str) -> Result<()> {
+        ensure!(
+            body.len() <= COMMENT_BODY_LIMIT,
+            "a review comment exceeds 60 KiB"
+        );
+        if let Some(comment) = &self.existing {
+            let response = graphql_mutation(
+                config,
+                "GitHub sticky summary update",
+                UPDATE_ISSUE_COMMENT,
+                json!({"id": comment.id, "body": body}),
+            )?;
+            let invalid = "invalid response from GitHub sticky summary update";
+            let updated =
+                graphql_result(&response, "/data/updateIssueComment/issueComment", invalid)?;
+            ensure!(updated["id"].as_str() == Some(comment.id.as_str()), invalid);
+        } else {
+            let response = graphql_mutation(
+                config,
+                "GitHub sticky summary creation",
+                ADD_COMMENT,
+                json!({"subjectId": self.pull_id, "body": body}),
+            )?;
+            let invalid = "invalid response from GitHub sticky summary creation";
+            let created = graphql_result(&response, "/data/addComment", invalid)?;
+            ensure!(
+                created["subject"]["id"].as_str() == Some(self.pull_id.as_str())
+                    && nonempty_string(&created["commentEdge"]["node"]["id"]).is_some(),
+                invalid
+            );
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn update_comment(config: &Path, comment_id: &str, body: &str) -> Result<()> {
@@ -615,6 +795,109 @@ mod tests {
             "Example output:\n```\n{SENTINEL_COMMENT_MARKER}\n```"
         ));
         assert!(!parse_thread(&data).resolve_eligible());
+    }
+
+    fn sticky_page(nodes: Vec<Value>, has_next_page: bool, end_cursor: Option<&str>) -> Value {
+        json!({"data": {"repository": {"pullRequest": {
+            "id": "PR_example",
+            "comments": {"nodes": nodes, "pageInfo": {
+                "hasNextPage": has_next_page,
+                "endCursor": end_cursor,
+            }},
+        }}}})
+    }
+
+    fn issue_comment(id: &str, body: &str, kind: &str, login: &str, viewer: bool) -> Value {
+        json!({
+            "id": id,
+            "body": body,
+            "author": {"__typename": kind, "login": login},
+            "viewerDidAuthor": viewer,
+        })
+    }
+
+    #[test]
+    fn sticky_summary_reuses_first_owned_exact_marker_across_pages() {
+        let body = format!("{STICKY_SUMMARY_MARKER}\n\n## Sentinel Review\n");
+        let empty = sticky_page(Vec::new(), false, None);
+        assert!(collect_sticky_summary(&[empty]).unwrap().needs_write(&body));
+
+        let quoted = format!("Example:\n{body}");
+        let suffix = format!("{STICKY_SUMMARY_MARKER} extra");
+        let first = sticky_page(
+            vec![
+                issue_comment("old", "## Sentinel Review\n", "Bot", "github-actions", true),
+                issue_comment(
+                    "inline",
+                    SENTINEL_COMMENT_MARKER,
+                    "Bot",
+                    "github-actions",
+                    true,
+                ),
+                issue_comment("quoted", &quoted, "Bot", "github-actions", false),
+                issue_comment("suffix", &suffix, "Bot", "github-actions", false),
+                issue_comment("foreign-bot", &body, "Bot", "unrelated-bot", false),
+                issue_comment("spoof", &body, "User", "github-actions", false),
+            ],
+            true,
+            Some("first"),
+        );
+        for (kind, login, viewer) in [
+            ("Bot", "github-actions", false),
+            ("Bot", "github-actions[bot]", false),
+            ("User", "reviewer", true),
+        ] {
+            let last = sticky_page(
+                vec![
+                    issue_comment("owned", &body, kind, login, viewer),
+                    issue_comment("duplicate", &body, "Bot", "github-actions", false),
+                ],
+                false,
+                Some("last"),
+            );
+            let summary = collect_sticky_summary(&[first.clone(), last]).unwrap();
+            assert_eq!(summary.existing.as_ref().unwrap().id, "owned");
+            assert!(!summary.needs_write(&body));
+            assert!(summary.needs_write(&format!("{body}\nNew overview")));
+        }
+    }
+
+    #[test]
+    fn sticky_summary_fails_closed_on_incomplete_or_invalid_pages() {
+        let first = sticky_page(Vec::new(), true, Some("first"));
+        assert!(collect_sticky_summary(&[]).is_err());
+        assert!(collect_sticky_summary(std::slice::from_ref(&first)).is_err());
+
+        let last = sticky_page(
+            vec![issue_comment(
+                "foreign", "Comment", "User", "reviewer", false,
+            )],
+            false,
+            Some("last"),
+        );
+        let mut partial = last.clone();
+        partial["errors"] = json!([{"message": "private-marker"}]);
+        let error = collect_sticky_summary(&[first.clone(), partial])
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), INVALID_STICKY_SUMMARY);
+        for (field, value) in [
+            ("/id", json!("other-pr")),
+            ("/id", json!("")),
+            ("/comments/pageInfo/endCursor", json!("first")),
+            ("/comments/nodes/0/id", json!("")),
+            ("/comments/nodes/0/author", json!({})),
+            ("/comments/nodes/0/viewerDidAuthor", Value::Null),
+        ] {
+            let mut invalid = last.clone();
+            *invalid["data"]["repository"]["pullRequest"]
+                .pointer_mut(field)
+                .unwrap() = value;
+            assert!(
+                collect_sticky_summary(&[first.clone(), invalid]).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

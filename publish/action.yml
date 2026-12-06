@@ -5,6 +5,10 @@ inputs:
   review-file:
     description: Path to the review artifact. Omit for Outdated cleanup only.
     required: false
+  sticky:
+    description: Keep the latest summary in one pull request conversation comment
+    required: false
+    default: 'false'
   base:
     description: Full pull request base commit SHA for cleanup without a review file
     required: false
@@ -50,6 +54,7 @@ runs:
         SENTINEL_REPOSITORY: ${{ inputs.repository }}
         SENTINEL_PR_NUMBER: ${{ inputs.pr-number }}
         SENTINEL_REVIEW_FILE: ${{ inputs.review-file }}
+        SENTINEL_STICKY: ${{ inputs.sticky || 'false' }}
         SENTINEL_BASE: ${{ inputs.base }}
         SENTINEL_HEAD: ${{ inputs.head }}
         GH_TOKEN: ${{ inputs.github-token }}
@@ -73,6 +78,8 @@ runs:
           printf '{"base":"%s","head":"%s","review":{"findings":[]}}\n' \
             "$SENTINEL_BASE" "$SENTINEL_HEAD" > "$SENTINEL_REVIEW_FILE"
           export SENTINEL_REVIEW_FILE
+          # クリーンアップだけでは既存の概要を上書きしない
+          export SENTINEL_STICKY=false
         fi
 
         "$SENTINEL_TOOLS/bin/sentinel" publish --repository="$SENTINEL_REPOSITORY"

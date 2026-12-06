@@ -156,6 +156,12 @@ enum Command {
         pr_number: NonZeroU64,
         #[arg(long, env = "SENTINEL_REVIEW_FILE", value_name = "PATH")]
         review_file: PathBuf,
+        #[arg(
+            long,
+            env = env_unless_empty("SENTINEL_STICKY"),
+            help = "Keep the latest summary in one pull request conversation comment"
+        )]
+        sticky: bool,
     },
     #[command(hide = true)]
     ReviewTool,
@@ -280,7 +286,8 @@ fn main() -> Result<()> {
             repository,
             pr_number,
             review_file,
-        } => publish::run(&repository, pr_number, &review_file),
+            sticky,
+        } => publish::run(&repository, pr_number, &review_file, sticky),
         Command::ReviewTool => review_tool::serve(),
     }
 }

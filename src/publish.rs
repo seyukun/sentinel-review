@@ -16,9 +16,9 @@ use subprocess::Exec;
 use crate::{
     diff::hunk_ranges,
     github::{
-        API_LIMIT, API_TIMEOUT, ReviewThread, SENTINEL_COMMENT_MARKER, THREAD_MUTATION_LIMIT,
-        current_review_thread, get_json, gh_api, resolve_thread, review_threads, update_comment,
-        valid_repository,
+        API_LIMIT, API_TIMEOUT, ReviewThread, SENTINEL_COMMENT_MARKER, STICKY_SUMMARY_MARKER,
+        THREAD_MUTATION_LIMIT, current_review_thread, get_json, gh_api, resolve_thread,
+        review_threads, sticky_summary, update_comment, valid_repository,
     },
     process::capture,
     review::{Category, Finding, ReviewArtifact, Severity, Suggestion, TokenUsage},
@@ -35,7 +35,12 @@ const STALE_REVIEW: &str =
     "Skipping Sentinel Review: the pull request is closed or the reviewed commits changed.";
 
 // 成果物と現在のPRを照合したレビュー投稿
-pub(crate) fn run(repository: &str, pr_number: NonZeroU64, review_file: &Path) -> Result<()> {
+pub(crate) fn run(
+    repository: &str,
+    pr_number: NonZeroU64,
+    review_file: &Path,
+    sticky: bool,
+) -> Result<()> {
     ensure!(valid_repository(repository), "expected a GitHub owner/repo");
     if let Some(server) = env::var_os("GITHUB_SERVER_URL") {
         ensure!(
@@ -132,7 +137,7 @@ pub(crate) fn run(repository: &str, pr_number: NonZeroU64, review_file: &Path) -
     } else {
         Vec::new()
     };
-    let payload = build_payload(&artifact, &new_findings, &files, &threads)?;
+    let submission = build_payload(&artifact, &new_findings, &files, &threads)?;
 
     for (id, body) in updates {
         if !current()? {
@@ -146,7 +151,24 @@ pub(crate) fn run(repository: &str, pr_number: NonZeroU64, review_file: &Path) -
         }
     }
 
-    if let Some(payload) = payload {
+    if sticky {
+        let body = sticky_summary_body(submission.as_ref(), artifact.token_usage);
+        let summary = sticky_summary(repository, pr_number, config.path())?;
+        if summary.needs_write(&body) {
+            if !current()? {
+                return Ok(());
+            }
+            summary.write(config.path(), &body)?;
+            println!("Published Sentinel Review summary.");
+        }
+    }
+
+    if let Some(mut submission) = submission.filter(|s| !sticky || !s.comments.is_empty()) {
+        if sticky {
+            submission.body = "Inline findings from Sentinel Review.".to_owned();
+        }
+        let payload = serde_json::to_vec(&submission)
+            .map_err(|_| anyhow!("could not encode the review payload"))?;
         if !current()? {
             return Ok(());
         }
@@ -166,7 +188,7 @@ pub(crate) fn run(repository: &str, pr_number: NonZeroU64, review_file: &Path) -
             API_LIMIT,
         )
         .map(|_| println!("Published Sentinel Review."))?;
-    } else {
+    } else if !sticky {
         println!("No findings to publish.");
     }
     Ok(())
@@ -451,13 +473,13 @@ struct InlineComment<'a> {
     start_side: Option<&'static str>,
 }
 
-// 行コメントの作成、指摘の集計およびJSON化
-fn build_payload(
-    artifact: &ReviewArtifact,
-    findings: &[&Finding],
+// 行コメントの作成と指摘の集計
+fn build_payload<'a>(
+    artifact: &'a ReviewArtifact,
+    findings: &[&'a Finding],
     files: &[Vec<PullFile>],
     threads: &[ReviewThread],
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Submission<'a>>> {
     let referenced: HashSet<_> = findings
         .iter()
         .filter(|finding| finding.line.is_some())
@@ -517,14 +539,12 @@ fn build_payload(
     if counts.is_empty() {
         return Ok(None);
     }
-    serde_json::to_vec(&Submission {
+    Ok(Some(Submission {
         commit_id: &artifact.head,
         event: "COMMENT",
         body: overview_body(counts, artifact.token_usage),
         comments,
-    })
-    .map(Some)
-    .map_err(|_| anyhow!("could not encode the review payload"))
+    }))
 }
 
 // (Label, color, legacy color) in count-column order.
@@ -594,6 +614,18 @@ fn overview_body(
             usage.input, usage.cache, usage.output
         )
         .unwrap();
+    }
+    body
+}
+
+fn sticky_summary_body(
+    submission: Option<&Submission<'_>>,
+    token_usage: Option<TokenUsage>,
+) -> String {
+    let mut body = format!("{STICKY_SUMMARY_MARKER}\n\n");
+    match submission {
+        Some(submission) => body.push_str(&submission.body),
+        None => body.push_str(&overview_body(BTreeMap::new(), token_usage)),
     }
     body
 }
@@ -774,7 +806,8 @@ mod tests {
 
     fn new_payload(artifact: &ReviewArtifact, files: &[Vec<PullFile>]) -> Result<Vec<u8>> {
         let plan = plan_matches(artifact, &[])?;
-        Ok(build_payload(artifact, &plan.new_findings, files, &[])?.unwrap())
+        let submission = build_payload(artifact, &plan.new_findings, files, &[])?.unwrap();
+        Ok(serde_json::to_vec(&submission)?)
     }
 
     // ファイル名と行番号を指定したテスト用指摘
@@ -928,10 +961,14 @@ mod tests {
         distinct.title = "A different issue".to_owned();
         artifact.review.findings.extend([distinct, duplicate]);
         let plan = plan_matches(&artifact, &threads).unwrap();
-        let payload = build_payload(&artifact, &plan.new_findings, &files, &threads)
+        let submission = build_payload(&artifact, &plan.new_findings, &files, &threads)
             .unwrap()
             .unwrap();
-        let payload: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            sticky_summary_body(Some(&submission), artifact.token_usage),
+            format!("{STICKY_SUMMARY_MARKER}\n\n{OVERVIEW_HEADER}{BUG_HIGH_COUNTS}")
+        );
+        let payload = serde_json::to_value(submission).unwrap();
         assert_eq!(
             payload["body"],
             format!("{OVERVIEW_HEADER}{BUG_HIGH_COUNTS}")
@@ -1460,7 +1497,15 @@ mod tests {
             payload["body"],
             format!("{table}\nInput: `123`, Cache: `456`, Output: `789`\n")
         );
-        assert!(build_payload(&artifact, &[], &[], &[]).unwrap().is_none());
+        let submission = build_payload(&artifact, &[], &[], &[]).unwrap();
+        assert!(submission.is_none());
+        assert_eq!(
+            sticky_summary_body(submission.as_ref(), artifact.token_usage),
+            format!(
+                "{STICKY_SUMMARY_MARKER}\n\n{OVERVIEW_HEADER}\
+                 | **Total (0)** | — | — | — | — | — |\n\nInput: `123`, Cache: `456`, Output: `789`\n"
+            )
+        );
     }
 
     #[test]

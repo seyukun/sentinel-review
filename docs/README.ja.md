@@ -104,16 +104,19 @@ jobs:
         with:
           pr-number: ${{ github.event.pull_request.number }}
           review-file: ${{ steps.result.outputs.download-path != '' && format('{0}/review.json', steps.result.outputs.download-path) || '' }}
+          # sticky: 'true'
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
           github-token: ${{ github.token }}
 ```
 
-対象の PR では、ワークフローがキャンセルされていなければ、レビュージョブが失敗したりスキップされたりしても投稿ジョブは実行されます。成果物がない場合は、固定した base と head のコミットを使って Outdated スレッドの Resolve だけを行います。ダウンロードに失敗した場合や成果物が不正な場合は、投稿ジョブが失敗します。
+対象の PR では、ワークフローがキャンセルされていなければ、レビュージョブが失敗したりスキップされたりしても投稿ジョブは実行されます。成果物がない場合は、PR イベントの base と head のコミットを使って Outdated スレッドの Resolve だけを行います。ダウンロードに失敗した場合や成果物が不正な場合は、投稿ジョブが失敗します。
 
-投稿 Action は、PR が開いており、現在の base と head が固定したコミットと一致することを確認します。**Sentinel Review** の見出しの下には件数表が 1 つあり、絵文字付きのタグをアルファベット順に並べ、列見出しに Shields.io の重大度バッジ、最終行に **Total (N)** を表示します。件数は右揃えで、0 件は `—`、1 件以上の Critical と High は太字で表示します。重複を除いた新規指摘は、インラインに載らない分もすべて集計します。PR 差分の変更後側に位置を確認できた指摘は、最大 50 件まで **Files changed** のインラインコメントにします。指摘がない場合や、PR がレビュー時点から更新された場合は投稿しません。
+投稿 Action は、PR が開いており、現在の base と head が成果物と一致することを確認します。成果物なしで Resolve する場合は PR イベントと比較します。**Sentinel Review** の見出しの下には件数表が 1 つあり、絵文字付きのタグをアルファベット順に並べ、列見出しに Shields.io の重大度バッジ、最終行に **Total (N)** を表示します。件数は右揃えで、0 件は `—`、1 件以上の Critical と High は太字で表示します。重複を除いた新規指摘は、インラインに載らない分もすべて集計します。PR 差分の変更後側に位置を確認できた指摘は、最大 50 件まで **Files changed** のインラインコメントにします。既定では概要をレビュー本文に表示し、新規指摘がない場合や、PR がレビュー時点から更新された場合はレビューを投稿しません。
 
-OpenCode が実行中に報告したトークン使用量を合算し、値が取得できた場合は表の下に表示します。**Input** はキャッシュされていない入力、**Cache** はキャッシュの読み取りと書き込みの合計、**Output** は可視出力と推論の合計です。新しい指摘がなければ、使用量だけでレビューを投稿することはありません。
+OpenCode が実行中に報告したトークン使用量を合算し、値が取得できた場合は表の下に表示します。**Input** はキャッシュされていない入力、**Cache** はキャッシュの読み取りと書き込みの合計、**Output** は可視出力と推論の合計です。
+
+投稿ステップで `sticky: 'true'` のコメントアウトを解除すると、最新のレビューの新規指摘数と、取得できたトークン使用量を PR の **Conversation** タブの通常コメント 1 件に表示します。レビューが成功した場合は、新規指摘が 0 件でも同じコメントを更新します。新規のインライン指摘がある場合に限り、別途レビューを投稿します。成果物がない場合、成果物のコミットが現在の PR と一致しない場合、PR が閉じている場合は概要を更新しません。
 
 インラインコメントでは、問題を伝える短い Markdown の `##` 見出しに続けて、`🐛 Bug | High` のように概要と同じタグの絵文字と重大度の色を使ったバッジを 1 つ表示します。その後に、差分の根拠とともに原因と影響を説明します。修正案があれば、最後に **Suggestion:** を表示します。タグは Bug、Security、Performance、Design、Maintainability、Readability、Test、Style、Other の 9 種類です。
 
@@ -127,15 +130,7 @@ OpenCode が実行中に報告したトークン使用量を合算し、値が�
 
 モデルは、Sentinel 自身の未解決かつ非 Outdated のインラインスレッドについても、Resolve を提案できます。返信がなく、元のレビュー対象コミットから現在の PR の head までの差分で、スレッドと重なるハンクに具体的な修正がある場合に限ります。同じファイルに、行範囲が重なる新規指摘や行番号のない新規指摘があれば、Resolve しません。投稿ジョブは Resolve の直前に PR とスレッドの最新状態を再確認します。判断がつかなければ未解決のまま残します。
 
-Outdated になった Sentinel 自身の未解決インラインスレッドは、新しい指摘や成果物がなくても、返信の有無にかかわらず Resolve します。解決済みにした会話は残ります。スレッドの取得にはレビュージョブの `pull-requests: read` が必要です。投稿ジョブには、投稿・編集用の `pull-requests: write` と、Resolve 用の `contents: write` が必要です。1 回の実行で、コメントの編集とスレッドの Resolve はそれぞれ最大 50 件です。
-
-### PR コメントからレビューを依頼する
-
-`issue_comment` で起動するには、ワークフローをデフォルトブランチに置く必要があります。GitHub.com で、同じリポジトリ内のオープンな PR（ドラフトを含む）の **Conversation** タブに、新しいコメントとして `/sentinel review` を投稿します。前後の空白を除いたコメント全文がコマンドと完全に一致する必要があります。リポジトリの実効権限が `write`、`maintain`、`admin` のいずれかである人だけがレビューを起動できます。
-
-コメントからのレビューでは、実行開始時に PR の現在の base と head を取得して固定し、Git のマージベースから head までの差分全体をレビューします。同じ PR の自動レビューとコメントからのレビューは同時に実行されません。重複の扱いは自動レビューと同じで、新しい指摘がなければ新しいレビューは投稿しません。進行状況はリポジトリの **Actions** タブで確認できます。
-
-[自己レビューワークフロー](../.github/workflows/sentinel-review.yml)を他のリポジトリで使う場合は、Sentinel 自体をチェックアウトするステップを省き、公開後の `seyukun/sentinel-review@v1` と `seyukun/sentinel-review/publish@v1` を使います。検証済みの PR 番号は `pr-number` として両方の Action に渡します。
+Outdated になった Sentinel 自身の未解決インラインスレッドは、新しい指摘や成果物がなくても、返信の有無にかかわらず Resolve します。解決済みにした会話は残ります。スレッドの取得にはレビュージョブの `pull-requests: read` が必要です。投稿ジョブには、投稿・編集用の `pull-requests: write` と、Resolve 用の `contents: write` が必要です。1 回の実行で、インラインコメントの編集とスレッドの Resolve はそれぞれ最大 50 件です。
 
 ### レビュー Action の入力
 
@@ -145,7 +140,6 @@ API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定し�
 | --- | --- | --- |
 | `base` | ベースの Git ref またはコミット SHA | 必須 |
 | `head` | レビュー対象の Git ref またはコミット SHA | `HEAD` |
-| `pr-number` | 現在のリポジトリの PR 番号（正の整数）。既存のレビュースレッドの取得に使用 | `github.event.pull_request.number`（なければ未設定） |
 | `language` | レビュー本文の言語。`ja` は日本語、`en` は英語 | モデルが選択 |
 | `LLM_API_TYPE` | `completions`（OpenAI Chat Completions）、`responses`（OpenAI Responses）、`anthropic`（Anthropic Messages API） | API モードで `completions` |
 | `LLM_API_URL` | HTTP(S) のベース URL（例: `https://llm.example.com/v1`）またはエンドポイントの完全な URL。末尾は `completions` が `/chat/completions`、`responses` が `/responses`、`anthropic` が `/messages`。クエリ、フラグメント、ユーザー情報は指定不可 | 未設定 |
@@ -182,8 +176,9 @@ API モードでは、`LLM_API_URL` と `LLM_MODEL_ID` をセットで指定し�
 | --- | --- | --- |
 | `pr-number` | GitHub の PR 番号 | 必須 |
 | `review-file` | ダウンロードしたレビュー結果の JSON ファイルの絶対パス | 未設定 |
-| `base` | 固定した PR のベースコミットの完全な SHA（16 進数 40 桁または 64 桁） | 未設定 |
-| `head` | 固定した PR のヘッドコミットの完全な SHA（16 進数 40 桁または 64 桁） | 未設定 |
+| `sticky` | PR の **Conversation** タブのコメント 1 件で概要を更新 | `false` |
+| `base` | PR イベントのベースコミットの完全な SHA（16 進数 40 桁または 64 桁） | 未設定 |
+| `head` | PR イベントのヘッドコミットの完全な SHA（16 進数 40 桁または 64 桁） | 未設定 |
 | `github-token` | 投稿・編集用の `pull-requests: write` と、スレッドの Resolve 用の `contents: write` を持つ GitHub トークン | 必須 |
 | `repository` | `owner/repo` 形式の GitHub リポジトリ | ワークフローのリポジトリ |
 
@@ -210,6 +205,12 @@ sentinel review --base main --language ja --llm-max-input-tokens 1M --llm-max-ou
 OpenCode ネイティブ設定を使う場合は、`--model` と、必要に応じて `--providers` や `SENTINEL_PROVIDER_API_KEY` を指定します。API モード用のフラグと環境変数は指定しませんが、`LLM_AGENT_CONCURRENT` と `LLM_AGENT_TIMEOUT_SECONDS` は指定できます。
 
 マージベースから head までのコミット済み差分をレビューし、結果を JSON で標準出力に書き出します。空差分では最初のレビューを省略し、`{"findings":[]}` を返します。PR の成果物を作る場合は、元のコメントから関連する変更があれば修正済みかどうかを判定します。実行や検証の失敗時は、標準エラー出力に理由を表示し、非ゼロで終了します。指摘の重大度は終了コードに影響しません。
+
+`gh` をインストールして `GH_TOKEN` を設定すると、既存の成果物を投稿し、概要を同じコメントで更新できます。
+
+```sh
+sentinel publish --sticky --repository OWNER/REPO --pr-number 123 --review-file review.json
+```
 
 ### 実装方針
 
